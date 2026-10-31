@@ -115,3 +115,15 @@ test('footer command buttons are not overlapped by the sell/repair/strike rect',
   await expect.poll(() => selected(page)).toBeGreaterThan(0);
   expect((await page.evaluate(() => window.__debugBuildingCount?.()))!.conyard).toBe(before);
 });
+
+test('Escape still cancels an armed targeting mode after the mission ends', async ({ page }) => {
+  await boot(page);
+  await page.keyboard.press('q');
+  await expect.poll(() => selected(page)).toBe(2);
+  await page.keyboard.press('a');
+  await expect.poll(() => page.evaluate(() => window.__debugTargetMode?.())).toBe(true);
+  await page.evaluate(() => window.__debugForceEnd?.('player'));
+  await expect.poll(() => page.evaluate(() => window.__debugVictory?.().over)).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect.poll(() => page.evaluate(() => window.__debugTargetMode?.())).toBe(false);
+});

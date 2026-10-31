@@ -579,6 +579,11 @@ export function makeInputHandlers(
   function onKeyDown(e: KeyboardEvent): void {
     // macOS sends no keyup for keys released while Cmd is down: a held arrow would stick.
     if (e.key === 'Meta') clearHeld();
+    // Mission over (controls disabled) with a targeting mode still armed: main's
+    // hotkey yields Escape to us, so cancel here or Escape does nothing at all.
+    if (e.key === 'Escape' && !briefing?.active() && controls?.enabled() === false && hasTargetMode()) {
+      e.preventDefault(); cancelTargetMode(); return;
+    }
     if (blocked() || e.defaultPrevented) return;
     const target = e.target;
     if (target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(target.tagName))) return;

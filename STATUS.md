@@ -1,4 +1,4 @@
-# Shard Dominion — Product Truth Table (v0.64, 2026-11-03)
+# Shard Dominion — Product Truth Table (v0.64.1, 2026-11-03)
 
 > The single current-state document. Three columns: what was promised, what is
 > implemented, what is machine-verified. The RFCs in `docs/` are HISTORICAL design
@@ -7,7 +7,12 @@
 > balance harness (`BALANCE=1 npx vitest run tests/balance/sweep.test.ts`) + the
 > difficulty gate (`BALANCE_DIFFICULTY=1 npx vitest run tests/balance/difficulty.test.ts`).
 
-## v0.64 — MODERN DISPLAY (2026-11-03; implemented and tested, NOT committed or deployed)
+## v0.64.1 (2026-11-03)
+
+Landed `c8b7913`, a 2026-10-30 fix that had only ever existed locally: Escape now cancels an armed
+targeting mode after a mission ends, and sidebar paging clamps to the last drawn page count.
+
+## v0.64 — MODERN DISPLAY (2026-11-03; deployed through the portal workflow, live-checked)
 
 "Modernize this game", read as the platform and presentation layer. **`src/sim`, `src/loaders`
 and `data/` are byte-identical to v0.63**, so determinism, saves, replays, lockstep and balance

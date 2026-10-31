@@ -3,12 +3,12 @@
 > Paste into a fresh Claude Code session, or read cold. Orientation + current state + how to work.
 > Deep per-slice history lives in `PROGRESS.md`; read it too. (Old bake-off-era handoff → `HANDOFF.bakeoff-era.md`.)
 
-## ⭐ v0.64 MODERN DISPLAY (2026-11-03 — READ FIRST; uncommitted on `main`, NOT deployed)
+## ⭐ v0.64 MODERN DISPLAY (2026-11-03 — READ FIRST; on `main`, deployed through the portal workflow)
 Widescreen/high-DPI stage (`src/view/stage.ts`: all layout is LOGICAL, never `canvas.width`),
 derived art (`scripts/art-gen/build_webp.py`: re-run after any art import), selection panel,
 settings + rebindable keys, touch, soft fog. Sim, loaders and data unchanged. Debug hooks report
 logical coords: at non-800×600 sizes convert through `__debugStage`. Evidence and the not-proven
-list are at the top of `STATUS.md`. Next action, when the owner asks: commit, then push to main.
+list are at the top of `STATUS.md`.
 
 ## ⭐ v0.63 ARMY FEEL (2026-11-02 — READ FIRST; deployed through the portal workflow)
 Group march (a selected group moves at its slowest member's pace; AI waves too), counter-aware

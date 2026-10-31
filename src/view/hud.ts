@@ -95,6 +95,7 @@ export function makeHUD(cfg: HUDConfig): {
   /** Per-tab scroll position (RA's sidebar arrows). Kept per tab so switching back
    *  to UNITS lands where you left it. */
   const tabPage: Record<MenuTab, number> = { base: 0, def: 0, units: 0, tech: 0 };
+  const tabPages: Record<MenuTab, number> = { base: 1, def: 1, units: 1, tech: 1 }; // last drawn page count
   const { canvas, stage, simState } = cfg;
   // The sidebar grows with the window. Extra height becomes extra rows per page, so a
   // tall display pages through the roster less.
@@ -343,7 +344,7 @@ export function makeHUD(cfg: HUDConfig): {
     },
     setTab(tab: MenuTab): void { activeTab = tab; },
     turnPage(tab: MenuTab, dir: 'prev' | 'next'): void {
-      tabPage[tab] = Math.max(0, tabPage[tab] + (dir === 'next' ? 1 : -1));
+      tabPage[tab] = Math.min(tabPages[tab] - 1, Math.max(0, tabPage[tab] + (dir === 'next' ? 1 : -1)));
     },
     rectOf(action: BuildAction): { x: number; y: number; w: number; h: number } | null {
       const r = rects.find(r => r.action === action);
@@ -535,6 +536,7 @@ export function makeHUD(cfg: HUDConfig): {
           (e.components.health?.hp ?? 1) > 0);
         const perPage = 8 + Math.floor((ph - PANEL_MIN_H) / 38);
         const totalPages = Math.max(1, Math.ceil(refs.length / perPage));
+        tabPages.tech = totalPages;
         if (tabPage.tech >= totalPages) tabPage.tech = 0;
         const shown = refs.slice(tabPage.tech * perPage, tabPage.tech * perPage + perPage);
         for (const r of shown) {
@@ -595,6 +597,7 @@ export function makeHUD(cfg: HUDConfig): {
         : itemsForTab(activeTab as MenuTab, cfg.units ?? [], cfg.structures ?? [], fid);
       const rowsPerPage = ROWS_PER_PAGE + Math.floor((ph - PANEL_MIN_H) / 34);
       const totalPages = pageCount(allItems, rowsPerPage);
+      tabPages[activeTab] = totalPages;
       if (tabPage[activeTab] >= totalPages) tabPage[activeTab] = 0;
       const menu = activeTab === 'tech' ? [] : pageOf(allItems, tabPage[activeTab], rowsPerPage);
       const standing = (id: string): boolean => cfg.hasStructure?.(id) ?? false;

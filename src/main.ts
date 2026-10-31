@@ -132,6 +132,7 @@ declare global {
     __debugA11y?: () => { teamShapes: boolean; lastAnnouncement: string };
     __debugEva?: () => { last: string; voice: boolean };
     __debugPlacement?: () => { structureId: string; tile: { tx: number; ty: number } } | null;
+    __debugTargetMode?: () => boolean;
     __debugStructureJob?: () => { structureId: string; ticksLeft: number; ready: boolean } | null;
   }
 }
@@ -953,6 +954,7 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
   };
   // Placement-mode debug hook (v0.54 gate): is the ghost still in hand?
   window.__debugPlacement = () => input.getPlacementMode();
+  window.__debugTargetMode = () => input.hasTargetMode();
   // EVA debug hook (v0.52 gate): last line + voice toggle state.
   window.__debugEva = () => ({ last: eva.last(), voice: eva.getVoiceEnabled() });
 
