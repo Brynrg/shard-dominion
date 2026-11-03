@@ -157,6 +157,8 @@ export interface View {
   setCamera(cam: Camera): void;
   /** Center the camera on a world position (mission boot centers on the HQ). */
   centerOn(wx: number, wy: number): void;
+  /** v0.63: glide the camera to a world position (scripted mission beats). */
+  panTo(wx: number, wy: number): void;
   /** The radar minimap rect in canvas pixels (for input hit-testing). */
   minimapRect(): { x: number; y: number; w: number; h: number };
   /** If (sx,sy) is inside the minimap, recentre the camera there and return true. */
@@ -184,6 +186,13 @@ export function makeView(cfg: ViewConfig): View {
 
   // Initial camera centered on the map
   const mapCenterWorld = tileToWorldCenter({ tx: Math.floor(mapWidth / 2), ty: Math.floor(mapHeight / 2) });
+  // v0.63 eased camera pan (scripted panCamera beats): a short ease-out glide
+  // instead of a cut. Any manual camera change cancels it. View-only state.
+  let panAnim: { fromX: number; fromY: number; toX: number; toY: number; start: number; ms: number } | null = null;
+  // v0.63 attack pings: where own entities took damage, for the radar (classic RTS
+  // "under attack" blip). Throttled per area; expiry on the animation clock.
+  const attackPings: { wx: number; wy: number; until: number }[] = [];
+  const PING_FRAMES = 60 * 4;
   const camera: Camera = {
     x: mapCenterWorld.wx - (canvas.width / 2) * (TILE_SUBUNITS / TILE_SIZE_PX),
     y: mapCenterWorld.wy - (canvas.height / 2) * (TILE_SUBUNITS / TILE_SIZE_PX),
@@ -345,6 +354,19 @@ export function makeView(cfg: ViewConfig): View {
       context.strokeStyle = '#ffd34d'; context.lineWidth = 1; context.stroke();
     }
 
+    // v0.63 attack pings: pulsing red rings where own units/buildings are being hit.
+    for (let i = attackPings.length - 1; i >= 0; i--) {
+      const pg = attackPings[i]!;
+      const left = pg.until - animTick;
+      if (left <= 0) { attackPings.splice(i, 1); continue; }
+      const px = x + (pg.wx / worldW) * w, py = y + (pg.wy / worldH) * h;
+      const pulse = (animTick % 40) / 40;             // 0→1 every ~0.66 s
+      const alpha = Math.min(1, left / 60) * (1 - pulse * 0.6);
+      context.strokeStyle = `rgba(255,74,61,${alpha.toFixed(3)})`;
+      context.lineWidth = 1.5;
+      context.beginPath(); context.arc(px, py, 3 + pulse * 6, 0, Math.PI * 2); context.stroke();
+    }
+
     // Viewport rectangle (where the main camera is looking). Width scales with zoom.
     if (particles.length > 512) particles.splice(0, particles.length - 512);
     const WPP = TILE_SUBUNITS / TILE_SIZE_PX;
@@ -384,9 +406,24 @@ export function makeView(cfg: ViewConfig): View {
 
   // Recentre the camera on a world point (clamped so the view stays on the map).
   function centerOn(wx: number, wy: number): void {
+    panAnim = null;
     const halfW = (canvas.width / 2) * (TILE_SUBUNITS / TILE_SIZE_PX);
     const halfH = (canvas.height / 2) * (TILE_SUBUNITS / TILE_SIZE_PX);
     Object.assign(camera, { x: wx - halfW, y: wy - halfH, zoom: camera.zoom });
+  }
+  // v0.63: glide the camera to a world point over `ms` wall-clock milliseconds.
+  function panTo(wx: number, wy: number, ms = 450): void {
+    const halfW = (canvas.width / 2) * (TILE_SUBUNITS / TILE_SIZE_PX);
+    const halfH = (canvas.height / 2) * (TILE_SUBUNITS / TILE_SIZE_PX);
+    panAnim = { fromX: camera.x, fromY: camera.y, toX: wx - halfW, toY: wy - halfH, start: performance.now(), ms };
+  }
+  function stepPan(now: number): void {
+    if (!panAnim) return;
+    const t = Math.min(1, (now - panAnim.start) / panAnim.ms);
+    const k = 1 - Math.pow(1 - t, 3); // ease-out cubic
+    Object.assign(camera, { x: panAnim.fromX + (panAnim.toX - panAnim.fromX) * k, y: panAnim.fromY + (panAnim.toY - panAnim.fromY) * k, zoom: camera.zoom });
+    clampCamera();
+    if (t >= 1) panAnim = null;
   }
 
   // ── Camera navigation (C&C/RA): edge-scroll + clamp to the map ──────────────
@@ -551,6 +588,13 @@ export function makeView(cfg: ViewConfig): View {
           if (ph != null && hp < ph) {
             if (e.components.faction?.faction === 'harvester') audio?.harvesterUnderAttack();
             else if (big) audio?.baseUnderAttack();
+            // Radar ping where it happened (one per ~6 tiles; refreshed while it continues).
+            const p = e.components.position;
+            if (p) {
+              const near = attackPings.find(q => Math.hypot(q.wx - p.wx, q.wy - p.wy) < TILE_SUBUNITS * 6);
+              if (near) near.until = animTick + PING_FRAMES;
+              else attackPings.push({ wx: p.wx, wy: p.wy, until: animTick + PING_FRAMES });
+            }
           }
           prevHp.set(e.id, hp);
         }
@@ -1663,6 +1707,7 @@ export function makeView(cfg: ViewConfig): View {
       accMs = ran === steps ? remainderMs : 0;
     }
 
+    stepPan(now);
     stepParticles(animationDtMs * 60 / 1000);
     stepDecals(animationDtMs * 60 / 1000);
     render();
@@ -1683,12 +1728,16 @@ export function makeView(cfg: ViewConfig): View {
       return camera;
     },
     setCamera(cam: Camera) {
+      panAnim = null; // a manual pan/scroll always wins over a scripted glide
       Object.assign(camera, cam);
     },
     /** Center the camera on a world position (mission boot: the player's HQ —
      *  the default map-center start leaves corner-start maps staring at fog). */
     centerOn(wx: number, wy: number) {
       centerOn(wx, wy);
+    },
+    panTo(wx: number, wy: number) {
+      panTo(wx, wy);
     },
     spriteBank: sprites,
     battlefieldRect,

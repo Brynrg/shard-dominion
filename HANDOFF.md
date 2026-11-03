@@ -3,6 +3,13 @@
 > Paste into a fresh Claude Code session, or read cold. Orientation + current state + how to work.
 > Deep per-slice history lives in `PROGRESS.md`; read it too. (Old bake-off-era handoff → `HANDOFF.bakeoff-era.md`.)
 
+## ⭐ v0.63 ARMY FEEL (2026-11-02 — READ FIRST; deployed through the portal workflow)
+Group march (a selected group moves at its slowest member's pace; AI waves too), counter-aware
+targeting, radar attack pings + EVA "Unit lost.", eased scripted camera pans. Found by playing:
+an M18 attack-move used to get the hero killed alone within ~100 s → DEFEAT. Details + evidence
+at the top of `STATUS.md` (v0.63 block). Deploy = push to main (`.github/workflows/deploy.yml`
+→ portal PR → auto-merge → Netlify); never hand-copy into the portal.
+
 ## ⭐ v0.62 WC3-PARITY BUILD-OUT (2026-09-05, branch `feat/wc3-parity` — READ FIRST, supersedes the v0.56 block below for "what's current")
 The 2026-09-05 review against WarCraft III and its four fixes are summarised at the top of
 `STATUS.md` (v0.62 block). Headlines: **heroes have an active kit** (`units[].abilities`,

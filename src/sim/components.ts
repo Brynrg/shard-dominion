@@ -29,6 +29,11 @@ export interface MovementComponent {
   boardTargetId?: import('./ids.js').EntityId | null;
   /** XP-5: flyers skip pathfinding, walls, and ground collision. */
   flying?: boolean;
+  /** v0.63 group march: for a formation order the cohort moves at its SLOWEST
+   *  member's pace (WC3 group movement), so a mixed army arrives together instead
+   *  of the hero/scouts reaching the enemy alone. Step length = min(speed, groupSpeed).
+   *  Cleared by stop and by single-unit / direct-target orders. Additive. */
+  groupSpeed?: number;
   /** Shift-queued follow-up orders (v0.51): on arrival the next waypoint becomes
    *  the live target (carrying its attack-move flag). Additive; in stateHash. */
   orderQueue?: { wx: number; wy: number; attackMove?: boolean }[];

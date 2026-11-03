@@ -1,11 +1,34 @@
-# Shard Dominion — Product Truth Table (v0.62, 2026-09-05)
+# Shard Dominion — Product Truth Table (v0.63, 2026-11-02)
 
 > The single current-state document. Three columns: what was promised, what is
 > implemented, what is machine-verified. The RFCs in `docs/` are HISTORICAL design
 > documents — this file supersedes their status lines.
-> Verification = 345 unit tests + 47 Playwright browser gates + the AI-vs-AI
+> Verification = 362 unit tests + 48 Playwright browser gates + the AI-vs-AI
 > balance harness (`BALANCE=1 npx vitest run tests/balance/sweep.test.ts`) + the
 > difficulty gate (`BALANCE_DIFFICULTY=1 npx vitest run tests/balance/difficulty.test.ts`).
+
+## v0.63 — ARMY FEEL (2026-11-02; research-driven improvement pass, deployed via the portal workflow)
+
+Hands-on playtest (M18, Q → A → click into the enemy base) found the biggest feel bug in the
+game: a mixed army strung itself across the whole map (spread ~38 tiles), the hero — the
+fastest unit — reached the enemy base alone, died in seconds, and because hero death is
+mission failure the mission ended in DEFEAT ~100 s after one order. Research (WC3 group
+movement; Tempest Rising's ALT shared-speed move; reviewer complaints about attack-move
+picking by distance; Frost Giant on onboarding) shaped a four-part pass:
+
+| Change | Where | Verified |
+|---|---|---|
+| **Group march**: a formation order (attack-move or right-click move with 2+ units) sets `movement.groupSpeed` to the cohort's slowest pace (ground/air separately); movement steps at min(speed, groupSpeed); stop / direct-target orders clear it. The AI's assault waves get the same rule. | `components.ts` (additive), `command.ts`, `movement.ts`, `ai.ts` | `group_march.test.ts` (5) · `v063_group_march.spec.ts` browser gate (same M18 order: cohort ≤10 tiles, hero alive, no defeat) · determinism harness |
+| **Counter-aware targeting**: score = distance × threat ÷ clamp(weapon effectiveness vs armour, 0.2, 1.5) — a rifleman shoots the infantry, a rocket trooper the tank; a poor matchup is still engaged when alone. | `combatTargeting.ts` | `counter_targeting.test.ts` (3) · BALANCE=1 sweep: all 9 matchups conclude, identical pattern to baseline (no balance shift) |
+| **Loss feedback**: radar attack pings where own units/buildings take damage (throttled per ~6 tiles); EVA "Unit lost." on field deaths (deduped 6 s). | `renderer.ts`, `main.ts` | seen in the playtest re-run (EVA last line `Unit lost.`, pings on radar) |
+| **Eased camera**: scripted `panCamera` beats glide (450 ms ease-out) instead of cutting; any manual scroll cancels the glide. | `renderer.ts` (`View.panTo`), `main.ts` | M1 trigger pan (visual) |
+
+Playtest re-run after the pass (same order): spread 3–7 tiles, 8 enemy units killed, 3 own
+infantry lost (announced), hero at full HP, mission still running.
+
+Still open after this pass (honest): no allied AI side; Home / double-tap centring is still an
+instant jump (RA convention, deliberate); no retreat/kite micro for the player's units; the
+balance harness's enemy side wins every matchup (pre-existing harness bias, not a game bias).
 
 ## v0.62 — THE WC3-PARITY BUILD-OUT (branch `feat/wc3-parity`, 2026-09-05; orchestrated: local coders wrote, Claude specified + corrected)
 

@@ -462,7 +462,7 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
       while (cameraDrained < reqs.length) {
         const r = reqs[cameraDrained++]!;
         const w = tileToWorldCenter({ tx: r.tx, ty: r.ty });
-        view.centerOn(w.wx, w.wy);
+        view.panTo(w.wx, w.wy); // v0.63: a glide, not a cut
       }
     },
   });
@@ -694,6 +694,9 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
     if (!powered && evaPrev.powered) evaSay('Low power. Build a Power Node.', 20000);
     evaPrev.powered = powered;
     if (evaPrev.army >= 0 && army > evaPrev.army) evaSay('Unit ready.');
+    // v0.63: field losses were silent (playtest: two riflemen died at the base with no
+    // notice). RA's "Unit lost." — deduped so a pitched battle doesn't chant it.
+    if (evaPrev.army >= 0 && army < evaPrev.army) evaSay('Unit lost.', 6000);
     evaPrev.army = army;
     const job = state.structureBuild.get(viewerTeam);
     const jobReady = !!job && job.ticksLeft <= 0;

@@ -653,3 +653,22 @@ pnpm run test:live → 6 passed (12s)  — S3: D deploys ConYard, B+click places
 At the **start** of a packet: read this whole file. At the **end** of a slice: update *Current state*, move the
 finished item to *Done so far*, paste the real *Last verify* output, and record any *Open questions*. The
 mechanical halt between slices is the moment this file is guaranteed written to disk.
+
+## v0.63 — Army feel pass (2026-11-02)
+
+Request: check portal + game state, research game dev as it applies here, improvement pass, deploy.
+- Portal: healthy (Netlify ready on 9360cac; PR #175 consolidated Shard Dominion to one entry).
+  Game repo: local checkout was behind origin by 3 commits with a STALE copy of the 2026-09-23
+  controls work uncommitted; origin already held a superset (35f5294 + e086f20). Snapshotted the
+  stale edits to ~/Agent_Work/snapshots/shard-dominion-2026-11-02-stale-controls-review and
+  stashed them; fast-forwarded to 4a0fcb8 (the deployed commit). node_modules was missing — the
+  first "verify" printed nothing; installed and re-verified (354 pass at baseline).
+- Research: web (RTS attack-move/responsiveness reviews, flow-field/formation movement, skirmish
+  AI, game-feel restraint, Frost Giant onboarding post) + hands-on playtests via debug hooks.
+- Found: attack-move strung the army across the map; hero died alone → DEFEAT in ~100 s.
+- Landed: group march, counter-aware targeting, attack pings + "Unit lost.", eased scripted pan.
+- Local coder (hermes-ask cheap) drafted tests/unit/group_march.test.ts; it had three APIs wrong
+  (runTick arg order, component access, position fields) and was rewritten in review. `code` lane
+  was DOWN this session.
+- Pass: pnpm run verify (362 passed, 20 skipped); BALANCE=1 sweep 9/9 conclude (same pattern as
+  baseline); full test:live — see commit message for the count.

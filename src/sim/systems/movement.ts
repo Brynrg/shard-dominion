@@ -176,8 +176,10 @@ export function makeMovementSystem(): { name: 'movement'; run(state: SimState): 
         const dx = wp.wx - pos.wx;
         const dy = wp.wy - pos.wy;
         const distSq = dx * dx + dy * dy;
+        // v0.63 group march: a formation order caps the step at the cohort's slowest pace.
+        const pace = m.groupSpeed != null && m.groupSpeed > 0 && m.groupSpeed < m.speed ? m.groupSpeed : m.speed;
 
-        if (distSq <= m.speed * m.speed) {
+        if (distSq <= pace * pace) {
           if (m.path.length > 1) {
             // Reached an intermediate waypoint → advance along the path.
             e.components.position = world(wp.wx, wp.wy);
@@ -201,8 +203,8 @@ export function makeMovementSystem(): { name: 'movement'; run(state: SimState): 
 
         const dist = Math.sqrt(distSq);
         const stepped = world(
-          pos.wx + (dx / dist) * m.speed,
-          pos.wy + (dy / dist) * m.speed,
+          pos.wx + (dx / dist) * pace,
+          pos.wy + (dy / dist) * pace,
         );
         // Ground units must not step onto a newly-blocked tile mid-leg.
         if (!flying && blockedFor(state, worldToTile(stepped), team)) {

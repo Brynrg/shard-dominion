@@ -113,6 +113,23 @@ function destFor(id: EntityId, slots: Map<EntityId, WorldPos> | null, fallback: 
   return slots?.get(id) ?? fallback;
 }
 
+/** v0.63 group march: the slowest pace per cohort (ground / air) of the selected combat
+ *  units, or null when fewer than two units move together. Deterministic (store order). */
+function cohortPace(state: SimState, actor: 'player' | 'enemy'): { ground: number; air: number } | null {
+  const members = selectedCombatMembers(state, actor);
+  if (members.length < 2) return null;
+  let ground = Infinity, air = Infinity;
+  for (const m of members) {
+    const sp = state.store.get(m.id)?.components.movement?.speed ?? Infinity;
+    if (m.flying) air = Math.min(air, sp); else ground = Math.min(ground, sp);
+  }
+  return { ground, air };
+}
+function applyPace(mv: { flying?: boolean; groupSpeed?: number }, pace: { ground: number; air: number } | null): void {
+  const p = pace ? (mv.flying ? pace.air : pace.ground) : Infinity;
+  if (Number.isFinite(p)) mv.groupSpeed = p; else delete mv.groupSpeed;
+}
+
 export function makeCommandSystem(queue: { drain(): CommandIntent[] }, structures: StructureDef[], heroIds: readonly string[] = ['warden', 'vane'], refinements: readonly Refinement[] = [], units: readonly { id: string; cost: number; producedBy?: string | null; abilities?: readonly AbilityDef[] }[] = [], teamFactions?: { player: { id?: string; costMult: number }; enemy: { id?: string; costMult: number } }): CommandSystem {
   const markers: ConfirmationMarker[] = [];
   const groups = new Map<string, EntityId[]>();
@@ -310,6 +327,7 @@ export function makeCommandSystem(queue: { drain(): CommandIntent[] }, structure
             const orderSlots = (!enemy && !isShard && !container && !ownRefinery)
               ? combatFormation(state, actor, intent.target)
               : null;
+            const orderPace = orderSlots ? cohortPace(state, actor) : null;
             for (const e of state.store.all()) {
               if (!e.components.selection?.selected) continue;
               if (e.components.faction?.team !== actor) continue;
@@ -341,6 +359,7 @@ export function makeCommandSystem(queue: { drain(): CommandIntent[] }, structure
                 const epos = enemy.components.position!;
                 if (!e.components.movement) e.components.movement = { target: null, path: [], speed: 10 };
                 e.components.movement.target = { wx: epos.wx, wy: epos.wy };
+                delete e.components.movement.groupSpeed; // direct target: full speed
                 e.components.combat.targetId = enemy.id;
                 if (e.components.harvest) e.components.harvest.state = 'IDLE';
                 accepted++;
@@ -354,6 +373,7 @@ export function makeCommandSystem(queue: { drain(): CommandIntent[] }, structure
                 if (!e.components.movement) e.components.movement = { target: null, path: [], speed: 10 };
                 const mv = e.components.movement;
                 const dest = destFor(e.id, orderSlots, intent.target);
+                applyPace(mv, orderPace);
                 if (intent.queued && mv.target) {
                   // Shift-queue (v0.51): append a waypoint; the unit keeps its
                   // current leg. Capped so a held key can't grow state unbounded.
@@ -385,6 +405,7 @@ export function makeCommandSystem(queue: { drain(): CommandIntent[] }, structure
             // Advance to the point, HOLDING to fight anything combatTargeting acquires
             // en route (movement skips stepping while attackMove && combat.targetId).
             const amSlots = combatFormation(state, actor, intent.target);
+            const amPace = amSlots ? cohortPace(state, actor) : null;
             for (const e of state.store.all()) {
               if (!e.components.selection?.selected) continue;
               if (e.components.faction?.team !== actor) continue;
@@ -405,6 +426,7 @@ export function makeCommandSystem(queue: { drain(): CommandIntent[] }, structure
                 mv.orderQueue = [];
                 e.components.combat.targetId = null;   // re-acquire nearest en route
               }
+              applyPace(mv, amPace);
               if (e.components.harvest) e.components.harvest.state = 'IDLE';
             }
             markers.push({ target: intent.target, remaining: MARKER_LIFETIME });
@@ -419,6 +441,7 @@ export function makeCommandSystem(queue: { drain(): CommandIntent[] }, structure
               if (e.components.building) continue;
               if (e.components.movement) {
                 e.components.movement = { ...e.components.movement, target: null, path: [], pathGoal: null, attackMove: false, orderQueue: [] };
+                delete e.components.movement.groupSpeed;
               }
               if (e.components.combat) e.components.combat.targetId = null;
               if (e.components.harvest) e.components.harvest.state = 'IDLE';

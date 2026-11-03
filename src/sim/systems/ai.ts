@@ -541,6 +541,17 @@ export function makeAiSystem(
             if (live) target = { ...live.pos };
           }
           const wave = finisher ? army.filter(healthy) : idleFresh;
+          // v0.63 group march (same rule the player gets): the wave moves at its slowest
+          // ground / air member, so the AI's tanks and infantry hit the base together.
+          let paceG = Infinity, paceA = Infinity;
+          for (const u of wave) {
+            const mv = u.components.movement; if (!mv) continue;
+            if (mv.flying) paceA = Math.min(paceA, mv.speed); else paceG = Math.min(paceG, mv.speed);
+          }
+          const march = (mv: { flying?: boolean; groupSpeed?: number }): void => {
+            const p = mv.flying ? paceA : paceG;
+            if (wave.length >= 2 && Number.isFinite(p)) mv.groupSpeed = p; else delete mv.groupSpeed;
+          };
           if (P.multiProng && wave.length >= 6) {
             // Two prongs from different approach angles (B5): half flanks.
             const flank = flankPoint(target, basePos);
@@ -549,6 +560,7 @@ export function makeAiSystem(
               if (!mv) continue;
               mv.target = i % 2 === 0 ? { ...target } : flank;
               mv.attackMove = true;
+              march(mv);
               committed.add(u.id);
             }
           } else {
@@ -557,6 +569,7 @@ export function makeAiSystem(
               if (!mv) continue;
               mv.target = { ...target };
               mv.attackMove = true;
+              march(mv);
               committed.add(u.id);
             }
           }

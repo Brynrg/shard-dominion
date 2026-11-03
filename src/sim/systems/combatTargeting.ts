@@ -12,7 +12,8 @@ import type { EntityId } from '../ids.js';
 function distance(a: WorldPos, b: WorldPos): number { return Math.hypot(a.wx - b.wx, a.wy - b.wy); }
 
 // The 'combatTargeting' system: each armed unit keeps a valid target, or picks the
-// NEAREST living enemy within weapon range. Sim-pure (state only).
+// best living enemy within weapon range — nearest, weighted by threat class and by
+// this weapon's effectiveness against the candidate's armour. Sim-pure (state only).
 export function makeCombatTargetingSystem(weapons: WeaponsFile, refinements: readonly Refinement[] = []): { name: 'combatTargeting'; run(state: SimState): void } {
   return {
     name: 'combatTargeting' as const,
@@ -75,7 +76,13 @@ export function makeCombatTargetingSystem(weapons: WeaponsFile, refinements: rea
           else if (isHarvester) threatMult = 1.5;   // harvesters: deprioritized
           else threatMult = 1.5;                     // other passives: also deprioritized
 
-          const score = d * threatMult;
+          // v0.63 counter-aware targeting: weight by how well THIS weapon hurts THAT
+          // armour, so a rocket trooper picks the tank and a rifleman the infantry
+          // instead of whatever stands nearest (the attack-move complaint every RTS
+          // review raises). Clamped so a poor matchup is still engaged when it is
+          // all that is in range.
+          const eff = Math.max(0.2, Math.min(1.5, weapons.matrix[weapon.type]?.[oc ?? 'NONE'] ?? 1));
+          const score = (d * threatMult) / eff;
           if (score < bestScore) { bestScore = score; bestId = other.id; }
         }
         combat.targetId = bestId; // null clears the target when nothing is in range
