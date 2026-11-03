@@ -100,13 +100,13 @@ export function itemsForTab(
 }
 
 /** Slice a tab's items into the visible page. */
-export function pageOf(items: readonly MenuItem[], page: number): MenuItem[] {
-  const start = Math.max(0, page) * ROWS_PER_PAGE;
-  return items.slice(start, start + ROWS_PER_PAGE);
+export function pageOf(items: readonly MenuItem[], page: number, rows = ROWS_PER_PAGE): MenuItem[] {
+  const start = Math.max(0, page) * rows;
+  return items.slice(start, start + rows);
 }
 
-export function pageCount(items: readonly MenuItem[]): number {
-  return Math.max(1, Math.ceil(items.length / ROWS_PER_PAGE));
+export function pageCount(items: readonly MenuItem[], rows = ROWS_PER_PAGE): number {
+  return Math.max(1, Math.ceil(items.length / rows));
 }
 
 /** The build/train item a hotkey maps to, honouring the faction lock. Heroes

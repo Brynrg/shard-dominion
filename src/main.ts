@@ -47,6 +47,10 @@ import { loadMission } from './loaders/missions.js';
 import { loadChallenges, loadChallengeProgress, completeChallenge, type Challenge } from './loaders/challenges.js';
 import { showTitleMenu, showEndScreen, showPauseMenu, showMissionSelect, showSkirmishSetup, showMultiplayerSetup, showDevMenu, showDeployment, showChoice, showCredits, showChallengeSelect, markCompleted, addBonus, takeBonus, loadProgress, recordCampaignCarry } from './view/menu.js';
 import { makeAudioEngine } from './view/audio.js';
+import { makeStage, toggleFullscreen } from './view/stage.js';
+import { makeSettings } from './view/settings.js';
+import { showSettingsPanel } from './view/settingsPanel.js';
+import { keyFor, translateKey } from './view/keymap.js';
 import economyConstantsData from '../data/economyConstants.json' with { type: 'json' };
 import structuresData from '../data/structures.json' with { type: 'json' };
 import weaponsData from '../data/weapons.json' with { type: 'json' };
@@ -88,6 +92,8 @@ declare global {
     __debugSelectedUnits?: () => { x: number; y: number; wx: number; wy: number; kind: string; hp: number; hasTarget: boolean; attackMove: boolean }[];
     __debugEnemyCombatScreenPos?: () => { x: number; y: number; hp: number } | null;
     __debugBattlefieldRect?: () => { x: number; y: number; w: number; h: number };
+    __debugHurt?: (team: 'player' | 'enemy') => number;
+    __debugStage?: () => { w: number; h: number; cssW: number; cssH: number; scale: number; backingW: number; backingH: number };
     __debugTeamHp?: () => { player: number; enemy: number };
     __debugEconomy?: () => { credits: number };
     __debugSelection?: () => number;
@@ -351,8 +357,10 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
   // Get canvas
   const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
   if (!canvas) throw new Error('Canvas element not found');
-  canvas.width = 800;
-  canvas.height = 600;
+  // Display + control preferences; the stage owns display pixels from here on.
+  const settings = makeSettings();
+  const stage = makeStage(canvas, { uiScale: settings.get().uiScale, mode: settings.get().resolution });
+  settings.subscribe(s => stage.configure({ uiScale: s.uiScale, mode: s.resolution }));
 
   // Onboarding: per-mission briefing (sim paused until dismissed) + objective banner.
   // W3: the HOW TO PLAY block teaches on the first two missions only; later briefings get the room.
@@ -374,6 +382,11 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
   // live selection box from input (both view-side; the sim stays screen-blind).
   const view = makeView({
     canvas,
+    stage,
+    getPrefs: () => settings.get(),
+    getKeyPan: () => input.getKeyPan(),
+    getGroups: () => commandSystem.groups,
+    commandKey: (id) => keyFor(id, settings.get().keys),
     simState: state,
     systems,
     // The MISSION's map size, not a constant: the camera clamp and minimap were
@@ -527,6 +540,10 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
     return null;
   }, {
     enabled: () => !paused && !missionResult().over,
+    stage,
+    uiAt: (sx, sy) => view.uiAt(sx, sy),
+    minZoom: () => view.zoomFloor(),
+    translateKey: (raw) => translateKey(raw, settings.get().keys),
     battlefield: () => view.battlefieldRect(),
     visible: pos => { const t = worldToTile(pos); return fogSystem.visible.has(`${t.tx},${t.ty}`); },
   });
@@ -613,6 +630,10 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
         setTeamShapes: (on) => a11y.setTeamShapes(on),
         getEvaVoice: () => eva.getVoiceEnabled(),
         setEvaVoice: (on) => eva.setVoiceEnabled(on),
+        onSettings: () => showSettingsPanel({
+          settings,
+          hotkeyOwner: (key) => itemForHotkey(key, units, structures, teamFactions.player.id)?.name ?? null,
+        }),
         onSave: () => {
           try {
             bootState.choice = mission.choice ? localStorage.getItem(`shardDominion.choice.${mission.id}`) : null;
@@ -639,7 +660,10 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
   };
   const SPEEDS = [0.5, 1, 1.5, 2];
   const onHotkey = (e: KeyboardEvent): void => {
+    // Alt+Enter: the classic PC-game fullscreen toggle (F11 is the browser's own).
+    if (e.altKey && e.key === 'Enter' && !e.repeat) { e.preventDefault(); void toggleFullscreen(); return; }
     if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (document.querySelector('.sd-settings')) return; // the settings panel owns the keyboard
     const target = e.target;
     if (target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
     if (onboarding.briefingActive()) return;      // briefing owns the screen
@@ -657,6 +681,13 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
   // Capture phase: fires BEFORE input's bubble-phase keydown, so Escape-while-placing
   // sees placement still active and yields to input's cancel instead of also pausing.
   window.addEventListener('keydown', onHotkey, { capture: true });
+
+  // A hidden tab freezes the render loop (and so the sim); the music should not keep
+  // playing over a stopped game. Lockstep matches hold for the peer the same way.
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { audio.suspend(); window.speechSynthesis?.cancel(); }
+    else if (audio.started()) audio.resume();
+  });
 
   // ── EVA + a11y event watcher (view-level, wall-clock — the sim never sees it).
   // Once a second, diff the viewer's side and announce the transitions (Westwood
@@ -855,6 +886,19 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
   };
 
   window.__debugBattlefieldRect = () => view.battlefieldRect();
+  window.__debugStage = () => stage.metrics();
+  // Test hook: wound a side (health bars must follow the fog rule). Same class of
+  // debug-only access as __debugForceEnd; returns how many entities it touched.
+  window.__debugHurt = (team) => {
+    let n = 0;
+    for (const e of state.store.all()) {
+      if (e.components.faction?.team === team && e.components.health && !e.components.building) {
+        e.components.health.hp = Math.max(1, e.components.health.hp * 0.5);
+        n += 1;
+      }
+    }
+    return n;
+  };
 
   window.__debugTeamHp = () => {
     let player = 0, enemy = 0;

@@ -14,6 +14,8 @@ import type { Refinement } from '../loaders/refinements.js';
 import type { Onboarding } from './onboarding.js';
 import type { EntityId } from '../sim/ids.js';
 import { makeSpriteBank, type SpriteBank, type UnitAnim } from './spritebank.js';
+import { hpColor, makeSelectionPanel } from './selectionPanel.js';
+import type { Stage } from './stage.js';
 import {
   hashStr, shatterFacetRect, chamferedRectPath, hexFacetPath,
   jitteredLine, buildCrackNetwork, drawCrackNetwork, type CrackBranch,
@@ -67,19 +69,29 @@ const DESIGNATOR: Record<string, string> = {
 };
 function designatorFor(kind: string): string { return DESIGNATOR[kind] ?? kind.slice(0, 2).toUpperCase(); }
 
-// Selection ring color
-const SELECTION_COLOR = '#ffff00';
+// Selection ring color (a calm green-cyan: the old pure yellow fought with the HUD gold)
+const SELECTION_COLOR = '#7df0c0';
 
 // Confirmation marker color
-const CONFIRMATION_COLOR = '#00ff00';
+const CONFIRMATION_COLOR = '#7dffb0';
 
 // Placement ghost colors
 const VALID_GHOST_COLOR = 'rgba(0, 255, 0, 0.5)';
 const INVALID_GHOST_COLOR = 'rgba(255, 0, 0, 0.5)';
 
+type Entity = ReturnType<SimState['store']['all']>[number];
+
 export interface ViewConfig {
   getCommandHint?: () => string | null;
   canvas: HTMLCanvasElement;
+  /** Logical layout size + real display pixels (see stage.ts). */
+  stage: Stage;
+  /** Player camera/effects preferences (view-only). */
+  getPrefs?: () => { screenShake: boolean; edgeScroll: boolean; scrollSpeed: number };
+  /** Held arrow keys as a unit direction, for continuous keyboard scrolling. */
+  getKeyPan?: () => { dx: number; dy: number };
+  /** Control groups from the command system, for the quick bar. */
+  getGroups?: () => ReadonlyMap<string, readonly EntityId[]>;
   simState: SimState;
   systems: readonly SimSystem[];
   mapWidth: number;
@@ -146,6 +158,8 @@ export interface ViewConfig {
   enemyPalette?: { hull: string; hullDark: string; accent: string; stripe: string };
   /** Enemy faction id (XP-3 skins: delivered faction re-renders beat team paint). */
   enemyFactionId?: string;
+  /** The key a sidebar command currently answers to (rebindable). */
+  commandKey?: (id: 'attack' | 'stop' | 'army') => string;
   /** A11y colorblind assist: draw team shape markers (○ own / ▲ hostile) on units. */
   getTeamShapes?: () => boolean;
 }
@@ -177,10 +191,14 @@ export interface View {
   readonly spriteBank: SpriteBank;
   /** Playable battlefield in canvas pixels (excludes the command sidebar + objective banner). */
   battlefieldRect(): { x: number; y: number; w: number; h: number };
+  /** True over on-field UI (selection panel, quick bar) that must swallow field clicks. */
+  uiAt(sx: number, sy: number): boolean;
+  /** The lowest zoom at which the map still fills the view. */
+  zoomFloor(): number;
 }
 
 export function makeView(cfg: ViewConfig): View {
-  const { canvas, simState, systems, mapWidth, mapHeight, confirmationMarkers, getSelectionBox, getPlacementMode, structures = [], getVictory, getFog, weapons = { matrix: {}, weapons: {} }, onboarding, objectiveWorld, getHover, cargoCapacity, audio, getTimeScale } = cfg;
+  const { canvas, stage, simState, systems, mapWidth, mapHeight, confirmationMarkers, getSelectionBox, getPlacementMode, structures = [], getVictory, getFog, weapons = { matrix: {}, weapons: {} }, onboarding, objectiveWorld, getHover, cargoCapacity, audio, getTimeScale } = cfg;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas 2D context not available');
 
@@ -194,8 +212,8 @@ export function makeView(cfg: ViewConfig): View {
   const attackPings: { wx: number; wy: number; until: number }[] = [];
   const PING_FRAMES = 60 * 4;
   const camera: Camera = {
-    x: mapCenterWorld.wx - (canvas.width / 2) * (TILE_SUBUNITS / TILE_SIZE_PX),
-    y: mapCenterWorld.wy - (canvas.height / 2) * (TILE_SUBUNITS / TILE_SIZE_PX),
+    x: mapCenterWorld.wx - (stage.w / 2) * (TILE_SUBUNITS / TILE_SIZE_PX),
+    y: mapCenterWorld.wy - (stage.h / 2) * (TILE_SUBUNITS / TILE_SIZE_PX),
     zoom: 1,
   };
 
@@ -214,7 +232,7 @@ export function makeView(cfg: ViewConfig): View {
   const context = ctx as CanvasRenderingContext2D;
 
   // Create HUD (clickable C&C-style build sidebar; getHover drives button highlight)
-  const hud = makeHUD({ canvas, simState, camera, getHover, cargoCapacity, viewerTeam: cfg.viewerTeam, isMuted: cfg.isMuted, unitCost: cfg.unitCost, powerDemandOf: cfg.powerDemandOf, playerFactionId: cfg.playerFactionId, isStorm: cfg.isStorm, refinements: cfg.refinements, units: cfg.hudUnits, structures: cfg.hudStructures, hasStructure: cfg.hasStructure, refinementBlocked: cfg.refinementBlocked });
+  const hud = makeHUD({ canvas, stage, commandKey: cfg.commandKey, simState, camera, getHover, cargoCapacity, viewerTeam: cfg.viewerTeam, isMuted: cfg.isMuted, unitCost: cfg.unitCost, powerDemandOf: cfg.powerDemandOf, playerFactionId: cfg.playerFactionId, isStorm: cfg.isStorm, refinements: cfg.refinements, units: cfg.hudUnits, structures: cfg.hudStructures, hasStructure: cfg.hasStructure, refinementBlocked: cfg.refinementBlocked });
 
   // Pre-bake the directional sprite bank once (S7-2). Units get DIRS fixed-lit
   // facings; buildings get a lit body. Animated accents are drawn live on top.
@@ -230,11 +248,23 @@ export function makeView(cfg: ViewConfig): View {
   });
   // Best-effort: swap in any delivered real sprite sheets (docs/ART_ASSETS_SPEC.md).
   // No manifest / missing sheets → silently stays procedural. Exposed for testing.
-  void sprites.loadManifest('art');
+  // Streaming: what is on the map loads first, the rest of the roster in the background.
+  {
+    const present = new Set(simState.store.all().map(e => e.components.faction?.faction ?? ''));
+    void sprites.loadManifest('art', sheet => present.has((sheet.split('/').pop() ?? '').split('__')[0] ?? ''));
+  }
   // Seamless ground tileset (procedural fallback per-tile). Loads async — if the
   // terrain bake already ran off the fallback, force a rebake once the real tiles
   // land so they don't wait for the next map reload.
   void sprites.loadTerrain('art').then(() => { terrainBaked = null; });
+
+  const selectionPanel = makeSelectionPanel({
+    ctx: context, stage, simState, viewerTeam: cfg.viewerTeam ?? 'player', sprites,
+    units: cfg.hudUnits ?? [], structures: cfg.hudStructures ?? [], weapons,
+    getHover, getGroups: cfg.getGroups,
+    leftLimit: () => { const r = minimapRect(); return r.x + r.w; },
+    rightLimit: () => hud.panelRect().x,
+  });
 
   // ── Radar minimap (bottom-left) ─────────────────────────────────────────────
   const MM = { size: 168, margin: 12 };
@@ -242,7 +272,7 @@ export function makeView(cfg: ViewConfig): View {
   let mmTerrain: HTMLCanvasElement | null = null; // cached terrain layer (baked once)
 
   function minimapRect(): { x: number; y: number; w: number; h: number } {
-    return { x: MM.margin, y: canvas.height - MM.size - MM.margin, w: MM.size, h: MM.size };
+    return { x: MM.margin, y: stage.h - MM.size - MM.margin, w: MM.size, h: MM.size };
   }
 
   // Bake the static terrain into an off-screen canvas at map resolution once; the
@@ -319,25 +349,19 @@ export function makeView(cfg: ViewConfig): View {
     context.drawImage(mmTerrain, x, y, w, h);
     context.imageSmoothingEnabled = smooth;
 
-    // Fog: darken explored, black-out unexplored.
+    // Fog: the same per-tile layer the field uses (hard-edged here so tiles read).
     if (fog) {
-      const cw = w / mapWidth, ch = h / mapHeight;
-      for (let ty = 0; ty < mapHeight; ty++) {
-        for (let tx = 0; tx < mapWidth; tx++) {
-          const key = `${tx},${ty}`;
-          if (fog.explored.has(key)) { if (fog.visible.has(key)) continue; context.fillStyle = 'rgba(0,0,0,0.45)'; }
-          else context.fillStyle = '#05070a';
-          context.fillRect(x + tx * cw, y + ty * ch, Math.ceil(cw), Math.ceil(ch));
-        }
-      }
+      const layer = fogLayer(fog);
+      const was = context.imageSmoothingEnabled;
+      context.imageSmoothingEnabled = false;
+      context.drawImage(layer, x, y, w, h);
+      context.imageSmoothingEnabled = was;
     }
 
     // Entity blips (skip anything the player can't see).
     for (const e of simState.store.all()) {
       const pos = e.components.position;
-      if (!pos) continue;
-      const t = worldToTile(pos);
-      if (fog && !fog.visible.has(`${t.tx},${t.ty}`)) continue;
+      if (!pos || !seenByViewer(e, fog)) continue; // fog AND cloak: a blip must not out a scout
       const team = e.components.faction?.team;
       const isBldg = !!e.components.building;
       context.fillStyle = team === 'player' ? '#5fd0ff' : team === 'enemy' ? '#ff5a4a' : '#d8d8d8';
@@ -372,10 +396,13 @@ export function makeView(cfg: ViewConfig): View {
     const WPP = TILE_SUBUNITS / TILE_SIZE_PX;
     const vx = x + (camera.x / worldW) * w;
     const vy = y + (camera.y / worldH) * h;
-    const vw = (canvas.width * WPP / camera.zoom / worldW) * w;
-    const vh = (canvas.height * WPP / camera.zoom / worldH) * h;
+    const vw = (stage.w * WPP / camera.zoom / worldW) * w;
+    const vh = (stage.h * WPP / camera.zoom / worldH) * h;
+    // Clipped to the radar: a wide view near the map's far corner must not spill out of it.
+    const vx0 = Math.max(x, vx), vy0 = Math.max(y, vy);
+    const vx1 = Math.min(x + w, vx + vw), vy1 = Math.min(y + h, vy + vh);
     context.strokeStyle = '#ffffff'; context.lineWidth = 1;
-    context.strokeRect(x + Math.max(0, vx - x), y + Math.max(0, vy - y), Math.min(w, vw), Math.min(h, vh));
+    if (vx1 > vx0 && vy1 > vy0) context.strokeRect(vx0, vy0, vx1 - vx0, vy1 - vy0);
     context.strokeStyle = '#00e5ff'; context.strokeRect(x - 0.5, y - 0.5, w + 1, h + 1);
   }
 
@@ -385,7 +412,7 @@ export function makeView(cfg: ViewConfig): View {
     if (!objectiveWorld) return;
     if (getVictory?.()?.over) return;
     const s = worldToScreen(objectiveWorld, camera);
-    const W = canvas.width, H = canvas.height;
+    const W = stage.w, H = stage.h;
     const onScreen = s.sx >= 0 && s.sx <= W && s.sy >= 0 && s.sy <= H;
     if (onScreen) return; // you can see the base — no arrow needed
     const cxp = W / 2, cyp = H / 2;
@@ -407,14 +434,16 @@ export function makeView(cfg: ViewConfig): View {
   // Recentre the camera on a world point (clamped so the view stays on the map).
   function centerOn(wx: number, wy: number): void {
     panAnim = null;
-    const halfW = (canvas.width / 2) * (TILE_SUBUNITS / TILE_SIZE_PX);
-    const halfH = (canvas.height / 2) * (TILE_SUBUNITS / TILE_SIZE_PX);
+    applyZoomFloor();
+    // Half the view at the CURRENT zoom: radar jumps used to land off-centre once zoomed.
+    const halfW = (stage.w / 2) * (TILE_SUBUNITS / TILE_SIZE_PX) / camera.zoom;
+    const halfH = (stage.h / 2) * (TILE_SUBUNITS / TILE_SIZE_PX) / camera.zoom;
     Object.assign(camera, { x: wx - halfW, y: wy - halfH, zoom: camera.zoom });
   }
   // v0.63: glide the camera to a world point over `ms` wall-clock milliseconds.
   function panTo(wx: number, wy: number, ms = 450): void {
-    const halfW = (canvas.width / 2) * (TILE_SUBUNITS / TILE_SIZE_PX);
-    const halfH = (canvas.height / 2) * (TILE_SUBUNITS / TILE_SIZE_PX);
+    const halfW = (stage.w / 2) * (TILE_SUBUNITS / TILE_SIZE_PX) / camera.zoom;
+    const halfH = (stage.h / 2) * (TILE_SUBUNITS / TILE_SIZE_PX) / camera.zoom;
     panAnim = { fromX: camera.x, fromY: camera.y, toX: wx - halfW, toY: wy - halfH, start: performance.now(), ms };
   }
   function stepPan(now: number): void {
@@ -432,8 +461,16 @@ export function makeView(cfg: ViewConfig): View {
   // displays pan at the same world units per second.
   let edgeSince = 0; // wall-clock when the cursor entered the edge band (0 = not in it)
   const EDGE_SCROLL_WU_PER_SEC = 11 * (TILE_SUBUNITS / TILE_SIZE_PX) * 60; // matches prior 60 Hz feel
+  function keyScroll(dtMs: number): void {
+    const held = cfg.getKeyPan?.();
+    if (!held || (!held.dx && !held.dy) || onboarding?.briefingActive()) return;
+    const spd = (EDGE_SCROLL_WU_PER_SEC * (cfg.getPrefs?.().scrollSpeed ?? 1) / camera.zoom) * (dtMs / 1000);
+    panAnim = null;
+    Object.assign(camera, { x: camera.x + held.dx * spd, y: camera.y + held.dy * spd, zoom: camera.zoom });
+  }
   function edgeScroll(dtMs: number): void {
     if (onboarding?.briefingActive()) return;
+    if (cfg.getPrefs?.().edgeScroll === false) { edgeSince = 0; return; }
     const cur = getHover?.();
     if (!cur) { edgeSince = 0; return; }
     // Dead zones (QA polish): hovering the COMMAND sidebar or the radar must not
@@ -442,8 +479,9 @@ export function makeView(cfg: ViewConfig): View {
     if (cur.sx >= p.x && cur.sx <= p.x + p.w && cur.sy >= p.y && cur.sy <= p.y + p.h) { edgeSince = 0; return; }
     const mm = minimapRect();
     if (cur.sx >= mm.x && cur.sx <= mm.x + mm.w && cur.sy >= mm.y && cur.sy <= mm.y + mm.h) { edgeSince = 0; return; }
+    if (selectionPanel.contains(cur.sx, cur.sy)) { edgeSince = 0; return; }
     const M = 16;                       // edge band (px) — was 28; too grabby (QA)
-    const W = canvas.width, H = canvas.height;
+    const W = stage.w, H = stage.h;
     const inBand = cur.sx <= M || cur.sx >= W - M || cur.sy <= M || cur.sy >= H - M;
     if (!inBand) { edgeSince = 0; return; }
     // Dwell: scroll only after ~180ms in the band, so drifting across an edge on the
@@ -454,7 +492,7 @@ export function makeView(cfg: ViewConfig): View {
     // Depth into the band (0 at the inner edge, 1 at the screen edge) tames overshoot.
     const depthX = cur.sx <= M ? (M - cur.sx) / M : cur.sx >= W - M ? (cur.sx - (W - M)) / M : 0;
     const depthY = cur.sy <= M ? (M - cur.sy) / M : cur.sy >= H - M ? (cur.sy - (H - M)) / M : 0;
-    const spd = (EDGE_SCROLL_WU_PER_SEC / camera.zoom) * (dtMs / 1000);
+    const spd = (EDGE_SCROLL_WU_PER_SEC * (cfg.getPrefs?.().scrollSpeed ?? 1) / camera.zoom) * (dtMs / 1000);
     let dx = 0, dy = 0;
     if (cur.sx <= M) dx = -spd * (0.45 + 0.55 * depthX);
     else if (cur.sx >= W - M) dx = spd * (0.45 + 0.55 * depthX);
@@ -464,23 +502,57 @@ export function makeView(cfg: ViewConfig): View {
   }
   // Keep the view on the map. A viewport larger than the map centres that axis
   // instead of sliding into a black void; ordinary pan may peek a quarter-tile.
+  // On a wide window a small map would sit in a black void: zoom in just enough that
+  // it always fills the view (a player can still zoom in further).
+  function zoomFloor(): number {
+    const WPP = TILE_SUBUNITS / TILE_SIZE_PX;
+    return Math.min(2.6, Math.max((stage.w * WPP) / worldW, (stage.h * WPP) / worldH));
+  }
+  function applyZoomFloor(): void {
+    const floor = zoomFloor();
+    if (camera.zoom < floor) Object.assign(camera, { x: camera.x, y: camera.y, zoom: floor });
+  }
   function clampCamera(): void {
     if (particles.length > 512) particles.splice(0, particles.length - 512);
+    applyZoomFloor();
     const WPP = TILE_SUBUNITS / TILE_SIZE_PX;
-    const visW = (canvas.width * WPP) / camera.zoom, visH = (canvas.height * WPP) / camera.zoom;
+    const visW = (stage.w * WPP) / camera.zoom, visH = (stage.h * WPP) / camera.zoom;
     const pad = TILE_SUBUNITS * 0.25;
-    let x = camera.x, y = camera.y;
-    if (visW >= worldW) x = (worldW - visW) / 2;
-    else x = Math.max(-pad, Math.min(worldW - visW + pad, camera.x));
-    if (visH >= worldH) y = (worldH - visH) / 2;
-    else y = Math.max(-pad, Math.min(worldH - visH + pad, camera.y));
+    // Scroll past the east edge by the sidebar's width: the last columns of every map
+    // used to be stuck underneath it, unreachable for building or even for reading.
+    const eastOverscroll = ((stage.w - hud.panelRect().x) * WPP) / camera.zoom;
+    const southOverscroll = (selectionPanel.bottomInset() * WPP) / camera.zoom;
+    const x = visW >= worldW + eastOverscroll ? (worldW - visW) / 2
+      : Math.max(-pad, Math.min(worldW - visW + pad + eastOverscroll, camera.x));
+    const y = visH >= worldH + southOverscroll ? (worldH - visH) / 2
+      : Math.max(-pad, Math.min(worldH - visH + pad + southOverscroll, camera.y));
     if (x !== camera.x || y !== camera.y) Object.assign(camera, { x, y, zoom: camera.zoom });
+  }
+
+  // What the viewer may see of an entity: the same rule the sprites follow. Health
+  // bars, rank chevrons, shells and shape markers used to skip it, so they drew over
+  // the fog and gave away hidden enemies.
+  function seenByViewer(e: Entity, fog: { visible: Set<string> } | undefined): boolean {
+    const pos = e.components.position;
+    if (!pos) return false;
+    if (e.components.stealth?.cloaked && e.components.faction?.team !== (cfg.viewerTeam ?? 'player')) return false;
+    if (!fog) return true;
+    const t = worldToTile(pos);
+    return fog.visible.has(`${t.tx},${t.ty}`);
+  }
+  // The sub-tick position sprites render at. Overlays drawn at the raw 20 Hz position
+  // visibly stutter against a 60 Hz sprite.
+  function interpolated(e: Entity, pos: WorldPos): WorldPos {
+    const prev = simState.prevPositions.get(e.id);
+    if (!prev) return pos;
+    const alpha = Math.min(1, accMs / STEP_MS);
+    return { wx: prev.wx + (pos.wx - prev.wx) * alpha, wy: prev.wy + (pos.wy - prev.wy) * alpha };
   }
 
   function battlefieldRect(): { x: number; y: number; w: number; h: number } {
     const p = hud.panelRect();
     const top = 40; // objective banner strip
-    return { x: 0, y: top, w: Math.max(0, p.x), h: Math.max(0, canvas.height - top) };
+    return { x: 0, y: top, w: Math.max(0, p.x), h: Math.max(0, stage.h - top) };
   }
 
   // ── Combat FX (view-only juice) ─────────────────────────────────────────────
@@ -501,7 +573,18 @@ export function makeView(cfg: ViewConfig): View {
   const prevHarvest = new Map<EntityId, string>();     // DOCK→SEEK transition → deposit chime
   let fxSeeded = false;
 
+  // Screen shake: only for structures dying on screen, and only a little. A common
+  // event that shook would be noise; respects reduced-motion and the player's setting.
+  let shake = 0;
+  function addShake(amount: number, wx: number, wy: number): void {
+    if (reducedMotion.matches || cfg.getPrefs?.().screenShake === false) return;
+    const p = worldToScreen({ wx, wy }, camera);
+    if (p.sx < 0 || p.sy < 0 || p.sx > stage.w || p.sy > stage.h) return;
+    shake = Math.min(7, shake + amount);
+  }
+
   function spawnExplosion(wx: number, wy: number, big: boolean): void {
+    if (big) addShake(5, wx, wy);
     const n = reducedMotion.matches ? 5 : big ? 22 : 12;
     particles.push({ wx, wy, vx: 0, vy: 0, life: 9, max: 9, size: big ? 23 : 12, kind: 'flash', hue: '#fff0ba' });
     for (let i = 0; i < (big ? 5 : 3); i++) {
@@ -551,6 +634,16 @@ export function makeView(cfg: ViewConfig): View {
   // Diff sim state each tick: find deaths (id gone) → explosion; find shots
   // (cooldown jumped back up) → muzzle flash at the barrel toward the target.
   function detectCombatFx(): void {
+    const viewer = cfg.viewerTeam ?? 'player';
+    const fog = getFog?.();
+    // Effects and their sounds follow sight, or a hidden fight announces itself. The
+    // viewer's own side always counts: a lone unit's death must still read as a death,
+    // even though its tile has already gone dark by the time this runs.
+    const inSight = (team: string, wx: number, wy: number): boolean => {
+      if (team === viewer || !fog) return true;
+      const t = worldToTile({ wx, wy });
+      return fog.visible.has(`${t.tx},${t.ty}`);
+    };
     const alive = new Set<EntityId>();
     for (const e of simState.store.all()) {
       alive.add(e.id);
@@ -564,13 +657,15 @@ export function makeView(cfg: ViewConfig): View {
       const cd = e.components.combat?.cooldownRemaining ?? 0;
       const prev = prevCooldown.get(e.id) ?? 0;
       if (fxSeeded && cd > prev + 0.001 && e.components.combat) {
+        firingUntil.set(e.id, animTick + 24); // ~0.4s window for the fire-strip pose
+      }
+      if (fxSeeded && cd > prev + 0.001 && e.components.combat && inSight(team, pos.wx, pos.wy)) {
         const rocket = e.components.combat.weaponId
           ? weapons?.weapons[e.components.combat.weaponId]?.type === 'ROCKET' : false;
         const ang = facingAngle(e, pos);
         const muzWx = pos.wx + Math.cos(ang) * TILE_SUBUNITS * 0.35;
         const muzWy = pos.wy + Math.sin(ang) * TILE_SUBUNITS * 0.35;
         spawnMuzzle(muzWx, muzWy, ang, rocket);
-        firingUntil.set(e.id, animTick + 24); // ~0.4s window for the fire-strip pose
         audio?.shot(rocket);
         // Tracer to the target so a shot reads clearly.
         const tgtId = e.components.combat.targetId;
@@ -578,7 +673,7 @@ export function makeView(cfg: ViewConfig): View {
         if (tp) spawnTracer(muzWx, muzWy, tp.wx, tp.wy, rocket ? '#ffce54' : '#fff2b0');
       }
       // ── Audio-readability cues (schema's cue set, finally implemented) ──────
-      if (fxSeeded && team === 'player') {
+      if (fxSeeded && team === viewer) {
         // A brand-new player unit (not seeded at boot) ⇒ training complete.
         if (!prevCooldown.has(e.id) && !big && (e.components.combat || e.components.harvest)) audio?.trainReady();
         // Player entity LOST hp since last tick ⇒ under attack (engine self-throttles).
@@ -606,7 +701,7 @@ export function makeView(cfg: ViewConfig): View {
         }
       }
       // Harvesting: kick up Shard flecks while a harvester is actively mining.
-      if (fxSeeded && e.components.harvest?.state === 'HARVEST' && Math.random() < 0.4) {
+      if (fxSeeded && e.components.harvest?.state === 'HARVEST' && inSight(team, pos.wx, pos.wy) && Math.random() < 0.4) {
         spawnHarvestSpark(pos.wx + (Math.random() - 0.5) * TILE_SUBUNITS * 0.5, pos.wy + (Math.random() - 0.5) * TILE_SUBUNITS * 0.3);
       }
       prevCooldown.set(e.id, cd);
@@ -614,7 +709,7 @@ export function makeView(cfg: ViewConfig): View {
     // Deaths: anything we saw last tick that's gone now.
     if (fxSeeded) {
       for (const [id, info] of prevAlive) {
-        if (!alive.has(id)) { spawnExplosion(info.wx, info.wy, info.big); spawnDecal(info.wx, info.wy, info.big); audio?.explosion(info.big); }
+        if (!alive.has(id) && inSight(info.team, info.wx, info.wy)) { spawnExplosion(info.wx, info.wy, info.big); spawnDecal(info.wx, info.wy, info.big); audio?.explosion(info.big); }
       }
     }
     for (const id of prevAlive.keys()) if (!alive.has(id)) { prevAlive.delete(id); prevCooldown.delete(id); prevHp.delete(id); prevHarvest.delete(id); firingUntil.delete(id); }
@@ -691,10 +786,33 @@ export function makeView(cfg: ViewConfig): View {
     }
   }
 
+  // Pre-rendered glows: one radial per colour. Building a gradient per particle per
+  // frame was the costliest thing in a big fight, and this also reads brighter.
+  const glowSprites = new Map<string, HTMLCanvasElement>();
+  function glowSprite(hue: string): HTMLCanvasElement {
+    let cv = glowSprites.get(hue);
+    if (!cv) {
+      cv = document.createElement('canvas');
+      cv.width = cv.height = 64;
+      const c = cv.getContext('2d') as CanvasRenderingContext2D;
+      const g = c.createRadialGradient(32, 32, 0, 32, 32, 32);
+      g.addColorStop(0, '#fff9df');
+      g.addColorStop(0.35, hue);
+      g.addColorStop(1, 'rgba(255,140,50,0)');
+      c.fillStyle = g;
+      c.fillRect(0, 0, 64, 64);
+      glowSprites.set(hue, cv);
+    }
+    return cv;
+  }
+
   function drawParticles(): void {
     for (const p of particles) {
       const s = worldToScreen({ wx: p.wx, wy: p.wy }, camera);
+      if (p.kind !== 'beam' && (s.sx < -80 || s.sy < -80 || s.sx > stage.w + 80 || s.sy > stage.h + 80)) continue;
       const t = Math.max(0, p.life / p.max);
+      // Light adds up; smoke and debris occlude.
+      context.globalCompositeOperation = p.kind === 'flash' || p.kind === 'beam' || p.kind === 'spark' ? 'lighter' : 'source-over';
       context.globalAlpha = p.kind === 'ring' ? t * 0.6 : (p.kind === 'beam' ? t * 0.85 : t);
       if (p.kind === 'ring') {
         context.strokeStyle = p.hue;
@@ -710,19 +828,19 @@ export function makeView(cfg: ViewConfig): View {
         context.fill();
       } else if (p.kind === 'flash') {
         const radius = p.size * (0.6 + t * 0.6) * camera.zoom;
-        const glow = context.createRadialGradient(s.sx, s.sy, 0, s.sx, s.sy, radius);
-        glow.addColorStop(0, '#fff9df');
-        glow.addColorStop(0.35, p.hue);
-        glow.addColorStop(1, 'rgba(255,140,50,0)');
-        context.fillStyle = glow;
-        context.beginPath();
-        context.arc(s.sx, s.sy, radius, 0, Math.PI * 2);
-        context.fill();
+        context.drawImage(glowSprite(p.hue), s.sx - radius, s.sy - radius, radius * 2, radius * 2);
       } else if (p.kind === 'beam') {
         // Tracer line muzzle → target.
         const e = worldToScreen({ wx: p.bx ?? p.wx, wy: p.by ?? p.wy }, camera);
-        context.strokeStyle = p.hue; context.lineWidth = p.size;
-        context.beginPath(); context.moveTo(s.sx, s.sy); context.lineTo(e.sx, e.sy); context.stroke();
+        context.strokeStyle = p.hue;
+        context.beginPath(); context.moveTo(s.sx, s.sy); context.lineTo(e.sx, e.sy);
+        context.lineWidth = p.size * 2.6 * camera.zoom;
+        const beamAlpha = context.globalAlpha;
+        context.globalAlpha = beamAlpha * 0.28;
+        context.stroke(); // soft outer glow
+        context.globalAlpha = beamAlpha;
+        context.lineWidth = p.size * camera.zoom;
+        context.stroke();
       } else if (p.kind === 'spark') {
         context.fillStyle = p.hue;
         context.beginPath(); context.arc(s.sx, s.sy, p.size * (0.5 + t * 0.6), 0, Math.PI * 2); context.fill();
@@ -732,18 +850,21 @@ export function makeView(cfg: ViewConfig): View {
       }
     }
     context.globalAlpha = 1;
+    context.globalCompositeOperation = 'source-over';
   }
 
   // Draw selection rings around selected entities
   // Veterancy chevrons (FG-5): gold marks above ranked units; cyan halo = the hero.
   function drawRankChevrons() {
+    const fog = getFog?.();
     for (const e of simState.store.all()) {
       const pos = e.components.position;
       if (!pos) continue;
       const isHero = e.components.faction?.faction === 'warden';
       const rank = e.components.experience?.rank ?? 0;
       if (!isHero && rank <= 0) continue;
-      const p = worldToScreen(pos, camera);
+      if (!seenByViewer(e, fog)) continue;
+      const p = worldToScreen(interpolated(e, pos), camera);
       if (isHero) {
         context.strokeStyle = 'rgba(0,229,255,0.65)';
         context.lineWidth = 1.5;
@@ -770,12 +891,14 @@ export function makeView(cfg: ViewConfig): View {
   function drawTeamShapeMarkers() {
     if (!cfg.getTeamShapes?.()) return;
     const viewer = cfg.viewerTeam ?? 'player';
+    const fog = getFog?.();
     for (const e of simState.store.all()) {
       const pos = e.components.position;
       const team = e.components.faction?.team;
       if (!pos || !team || e.components.building) continue;
       if ((e.components.health?.hp ?? 1) <= 0) continue;
-      const p = worldToScreen(pos, camera);
+      if (!seenByViewer(e, fog)) continue;
+      const p = worldToScreen(interpolated(e, pos), camera);
       const r = 3.5 * camera.zoom;
       const y = p.sy - 11 * camera.zoom;
       for (const [stroke, width] of [['rgba(0,0,0,0.85)', 3.5], ['#ffffff', 1.5]] as const) {
@@ -797,8 +920,11 @@ export function makeView(cfg: ViewConfig): View {
 
   function drawSelectionRings() {
     const selected: Array<ReturnType<typeof simState.store.all>[number]> = [];
+    // Selection is per seat in shared state: only ever draw this viewer's own. In a
+    // lockstep match the opponent's rings and routes would otherwise show through fog.
     for (const e of simState.store.all()) {
-      if (e.components.selection?.selected && e.components.position) selected.push(e);
+      if (e.components.selection?.selected && e.components.position
+        && e.components.faction?.team === (cfg.viewerTeam ?? 'player')) selected.push(e);
     }
     const nSel = selected.length;
     const showTags = nSel > 0 && nSel <= 4;
@@ -856,7 +982,7 @@ export function makeView(cfg: ViewConfig): View {
 
     for (const e of selected) {
       const pos = e.components.position!;
-      const screenPos = worldToScreen(pos, camera);
+      const screenPos = worldToScreen(interpolated(e, pos), camera);
       const size = TILE_SIZE_PX * 0.8 * zRing;
 
       // Rally flag (FG-1): a selected producer shows where its units will gather —
@@ -891,13 +1017,22 @@ export function makeView(cfg: ViewConfig): View {
         context.restore();
       }
 
-      // Draw selection ring (capped so zoom cannot dominate the sprite).
+      // Ground-plane ring: an ellipse under the unit, with a soft glow. Buildings get one
+      // that fits the structure; a unit-sized ring on a base read as a stray decal.
+      const isBuilding = !!e.components.building;
+      const ringR = isBuilding ? sprites.BLDG * 0.56 * camera.zoom : Math.min(size / 2 + 3, TILE_SIZE_PX * 0.55);
+      const ringY = screenPos.sy + (isBuilding ? ringR * 0.12 : ringR * 0.28);
+      context.save();
       context.strokeStyle = SELECTION_COLOR;
-      context.lineWidth = lineW;
-      const ringR = Math.min(size / 2 + 3, TILE_SIZE_PX * 0.55);
       context.beginPath();
-      context.arc(screenPos.sx, screenPos.sy, ringR, 0, Math.PI * 2);
+      context.ellipse(screenPos.sx, ringY, ringR, ringR * 0.68, 0, 0, Math.PI * 2);
+      context.globalAlpha = 0.28;
+      context.lineWidth = lineW * 3;
       context.stroke();
+      context.globalAlpha = 1;
+      context.lineWidth = lineW;
+      context.stroke();
+      context.restore();
 
       const kind = e.components.faction?.faction;
       if (showTags && kind) drawDesignatorTag(designatorFor(kind), screenPos.sx, screenPos.sy, ringR);
@@ -929,15 +1064,11 @@ export function makeView(cfg: ViewConfig): View {
     if (!box || (box.width === 0 && box.height === 0)) return;
     const { x, y, width, height } = box;
 
-    context.strokeStyle = SELECTION_COLOR;
-    context.lineWidth = 2;
-    context.setLineDash([5, 5]);
-    context.strokeRect(x, y, width, height);
-    context.setLineDash([]);
-
-    // Fill with semi-transparent color
-    context.fillStyle = 'rgba(255, 255, 0, 0.2)';
+    context.fillStyle = 'rgba(125, 240, 192, 0.10)';
     context.fillRect(x, y, width, height);
+    context.strokeStyle = SELECTION_COLOR;
+    context.lineWidth = 1;
+    context.strokeRect(x + 0.5, y + 0.5, width, height);
   }
 
   // Draw confirmation markers (owned by the command system, passed in via cfg).
@@ -948,74 +1079,72 @@ export function makeView(cfg: ViewConfig): View {
       const screenPos = worldToScreen(marker.target, camera);
       const progress = marker.remaining / 10; // 10 ticks lifetime
 
+      // Two rings collapsing onto the point: reads as "there", not as a static badge.
       context.strokeStyle = CONFIRMATION_COLOR;
-      context.lineWidth = 2;
+      context.lineWidth = 1.5;
       context.globalAlpha = progress;
-      context.beginPath();
-      context.arc(screenPos.sx, screenPos.sy, 10, 0, Math.PI * 2);
-      context.stroke();
+      for (const k of [1, 0.55]) {
+        const r = (5 + 13 * progress * k) * camera.zoom;
+        context.beginPath();
+        context.ellipse(screenPos.sx, screenPos.sy, r, r * 0.68, 0, 0, Math.PI * 2);
+        context.stroke();
+      }
       context.globalAlpha = 1;
     }
   }
 
-  // Draw health bars above units with hp < maxHp
+  // Health bars: only for what the viewer can see, tracking the interpolated sprite.
+  // A trailing pale segment shows damage just taken, so hits read even in a crowd.
+  const hpGhost = new Map<EntityId, number>();
   function drawHealthBars() {
+    const fog = getFog?.();
+    const decay = 1 - Math.exp(-frameDtMs / 450);
+    const zoomed = Math.min(camera.zoom, 1.5);
     for (const e of simState.store.all()) {
       const health = e.components.health;
-      if (!health || health.hp >= health.maxHp) continue;
+      if (!health) continue;
+      const ratio = Math.max(0, Math.min(1, health.hp / health.maxHp));
+      const selected = !!e.components.selection?.selected && e.components.faction?.team === (cfg.viewerTeam ?? 'player');
+      if (ratio >= 1 && !selected) { hpGhost.delete(e.id); continue; }
       const pos = e.components.position;
-      if (!pos) continue;
+      if (!pos || !seenByViewer(e, fog)) continue;
+      const screenPos = worldToScreen(interpolated(e, pos), camera);
+      if (screenPos.sx < -60 || screenPos.sy < -60 || screenPos.sx > stage.w + 60 || screenPos.sy > stage.h + 60) continue;
 
-      const screenPos = worldToScreen(pos, camera);
-      const barWidth = TILE_SIZE_PX * 0.8 * camera.zoom;
-      const barHeight = 4;
+      const isBuilding = !!e.components.building;
+      const barWidth = (isBuilding ? sprites.BLDG * 0.72 : TILE_SIZE_PX * 0.8) * zoomed;
+      const barHeight = isBuilding ? 5 : 3.5;
       const barX = screenPos.sx - barWidth / 2;
-      const barY = screenPos.sy - TILE_SIZE_PX * 0.5 * camera.zoom;
+      const barY = screenPos.sy - (isBuilding ? sprites.BLDG * 0.5 : TILE_SIZE_PX * 0.56) * camera.zoom;
 
-      // Red background
-      context.fillStyle = '#ff0000';
-      context.fillRect(barX, barY, barWidth, barHeight);
+      let ghost = hpGhost.get(e.id) ?? ratio;
+      ghost = ghost > ratio ? ghost + (ratio - ghost) * decay : ratio;
+      hpGhost.set(e.id, ghost);
 
-      // Green fill based on hp/maxHp
-      const hpRatio = Math.max(0, Math.min(1, health.hp / health.maxHp));
-      context.fillStyle = '#00ff00';
-      context.fillRect(barX, barY, barWidth * hpRatio, barHeight);
+      context.fillStyle = 'rgba(4,6,10,0.85)';
+      context.fillRect(barX - 1, barY - 1, barWidth + 2, barHeight + 2);
+      context.fillStyle = 'rgba(255,236,190,0.75)';
+      context.fillRect(barX, barY, barWidth * ghost, barHeight);
+      context.fillStyle = hpColor(ratio);
+      context.fillRect(barX, barY, barWidth * ratio, barHeight);
     }
+    if (hpGhost.size > 400) hpGhost.clear();
   }
 
-  // Draw slab tiles
+  // Slabs: one pass over the entities. This used to scan every entity for every tile
+  // of the map on every frame (over 200k checks a frame on a 48×48 map).
   function drawSlabs() {
-    const { width, height } = simState.grid;
-    for (let ty = 0; ty < height; ty++) {
-      for (let tx = 0; tx < width; tx++) {
-        // Check if this tile has a slab entity
-        let hasSlab = false;
-        for (const e of simState.store.all()) {
-          const pos = e.components.position;
-          if (!pos) continue;
-          const entityTile = worldToTile(pos);
-          if (entityTile.tx === tx && entityTile.ty === ty) {
-            const faction = e.components.faction;
-            if (faction?.faction === 'concrete_slab') {
-              hasSlab = true;
-              break;
-            }
-          }
-        }
-
-        if (hasSlab) {
-          const tilePos = tileToWorldCenter({ tx, ty });
-          const screenPos = worldToScreen(tilePos, camera);
-          const ss = TILE_SIZE_PX * camera.zoom;
-          context.fillStyle = SLAB_COLOR;
-          context.fillRect(
-            Math.floor(screenPos.sx - ss / 2),
-            Math.floor(screenPos.sy - ss / 2),
-            Math.ceil(ss) + 1,
-            Math.ceil(ss) + 1,
-          );
-        }
-      }
+    for (const e of simState.store.all()) {
+      if (e.components.faction?.faction !== 'concrete_slab' || !e.components.position) continue;
+      const screenPos = worldToScreen(tileToWorldCenter(worldToTile(e.components.position)), camera);
+      const ss = TILE_SIZE_PX * camera.zoom;
+      context.fillStyle = SLAB_COLOR;
+      context.fillRect(
+        Math.floor(screenPos.sx - ss / 2),
+        Math.floor(screenPos.sy - ss / 2),
+        Math.ceil(ss) + 1,
+        Math.ceil(ss) + 1,
+      );
     }
   }
 
@@ -1075,13 +1204,13 @@ export function makeView(cfg: ViewConfig): View {
     const bannerColor = victory.winner === viewer ? '#00ff00' : '#ff0000';
 
     context.fillStyle = 'rgba(0, 0, 0, 0.7)';
-    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.fillRect(0, 0, stage.w, stage.h);
 
     context.fillStyle = bannerColor;
     context.font = 'bold 60px monospace';
     context.textAlign = 'center';
     context.textBaseline = 'middle';
-    context.fillText(bannerText, canvas.width / 2, canvas.height / 2);
+    context.fillText(bannerText, stage.w / 2, stage.h / 2);
   }
 
   // Deterministic per-tile hash in [0,1) (stable across frames — texture doesn't crawl).
@@ -1105,16 +1234,21 @@ export function makeView(cfg: ViewConfig): View {
   function bakeTerrain(): HTMLCanvasElement {
     const { width, height } = simState.grid;
     const cv = document.createElement('canvas');
-    cv.width = Math.max(1, width * TILE_SIZE_PX);
-    cv.height = Math.max(1, height * TILE_SIZE_PX);
+    // Baked at 2× (the tiles are 128px) so the ground stays sharp on real display
+    // pixels; large maps stop at 4096 to stay within safe canvas memory.
+    const density = stage.lowFidelity() ? 1 : Math.min(2, 4096 / (Math.max(width, height, 1) * TILE_SIZE_PX));
+    cv.width = Math.max(1, Math.round(width * TILE_SIZE_PX * density));
+    cv.height = Math.max(1, Math.round(height * TILE_SIZE_PX * density));
     const c = cv.getContext('2d') as CanvasRenderingContext2D;
+    c.scale(density, density);
+    c.imageSmoothingQuality = 'high';
     for (let ty = 0; ty < height; ty++) {
       for (let tx = 0; tx < width; tx++) {
         const type = simState.grid.terrainAt({ tx, ty });
         const tileKey = `${tx},${ty}`;
         const px = tx * TILE_SIZE_PX, py = ty * TILE_SIZE_PX, S = TILE_SIZE_PX;
-        const density = simState.shardDensity.get(tileKey) ?? 0;
-        const tile = sprites.getTerrainTile(type, tileHash(tx, ty, 7) < 0.5 ? 0 : 1, density);
+        const shard = simState.shardDensity.get(tileKey) ?? 0;
+        const tile = sprites.getTerrainTile(type, tileHash(tx, ty, 7) < 0.5 ? 0 : 1, shard);
         if (tile) {
           c.drawImage(tile, px, py, S, S);
           // Quiet high-frequency albedo so infantry reads above the ground.
@@ -1231,38 +1365,91 @@ export function makeView(cfg: ViewConfig): View {
     }
   }
 
-  // Blit the baked field through the camera transform, then the per-frame fog
-  // overlay (flat rects only — no jitter recompute, so this part staying live is fine).
+  // One pixel per tile: fog state as alpha. Rebuilt once per sim tick, not per frame,
+  // then stretched with smoothing onto the field for soft-edged fog, and without it
+  // onto the radar. The old pass filled ~2,300 squares a frame for each of them.
+  let fogCanvas: HTMLCanvasElement | null = null;
+  let fogImage: ImageData | null = null;
+  let fogBuiltTick = -1;
+  function fogLayer(fog: { visible: Set<string>; explored: Set<string> }): HTMLCanvasElement {
+    const { width, height } = simState.grid;
+    if (!fogCanvas) {
+      fogCanvas = document.createElement('canvas');
+      fogCanvas.width = Math.max(1, width);
+      fogCanvas.height = Math.max(1, height);
+    }
+    const c = fogCanvas.getContext('2d') as CanvasRenderingContext2D;
+    if (!fogImage) fogImage = c.createImageData(fogCanvas.width, fogCanvas.height);
+    if (fogBuiltTick !== simState.tick) {
+      fogBuiltTick = simState.tick;
+      const d = fogImage.data;
+      let i = 0;
+      for (let ty = 0; ty < height; ty++) {
+        for (let tx = 0; tx < width; tx++) {
+          const key = `${tx},${ty}`;
+          const explored = fog.explored.has(key);
+          d[i] = explored ? 6 : 7; d[i + 1] = explored ? 8 : 7; d[i + 2] = explored ? 11 : 7;
+          d[i + 3] = !explored ? 255 : fog.visible.has(key) ? 0 : 158;
+          i += 4;
+        }
+      }
+      c.putImageData(fogImage, 0, 0);
+    }
+    return fogCanvas;
+  }
+
+  // Blit the baked field through the camera transform, then the soft fog on top.
   function drawTerrain(): void {
     if (!terrainBaked) terrainBaked = bakeTerrain();
+    const { width, height } = simState.grid;
     const worldToBakedPx = TILE_SIZE_PX / TILE_SUBUNITS;
+    const fieldW = width * TILE_SIZE_PX, fieldH = height * TILE_SIZE_PX;
     context.save();
-    context.setTransform(
+    // transform(), not setTransform(): this composes with the stage scale and any shake.
+    context.transform(
       camera.zoom, 0, 0, camera.zoom,
       -camera.x * worldToBakedPx * camera.zoom, -camera.y * worldToBakedPx * camera.zoom,
     );
-    context.drawImage(terrainBaked, 0, 0);
+    context.drawImage(terrainBaked, 0, 0, fieldW, fieldH);
     context.restore();
+  }
 
+  // Fog goes over the ground and everything standing on it, so a unit at the edge of
+  // sight fades with the terrain instead of popping against a hard square.
+  function drawFog(): void {
     const fog = getFog?.();
     if (!fog) return;
     const { width, height } = simState.grid;
-    for (let ty = 0; ty < height; ty++) {
-      for (let tx = 0; tx < width; tx++) {
-        const tileKey = `${tx},${ty}`;
-        const isVisible = fog.visible.has(tileKey);
-        const isExplored = fog.explored.has(tileKey);
-        if (isExplored && isVisible) continue; // fully lit — nothing to overlay
-        const tilePos = tileToWorldCenter({ tx, ty });
-        const screenPos = worldToScreen(tilePos, camera);
-        const TS = TILE_SIZE_PX * camera.zoom;
-        const px = Math.floor(screenPos.sx - TS / 2);
-        const py = Math.floor(screenPos.sy - TS / 2);
-        const DS = Math.ceil(TS) + 1;
-        context.fillStyle = isExplored ? 'rgba(6,8,11,0.62)' : '#070707';
-        context.fillRect(px, py, DS, DS);
-      }
+    const worldToBakedPx = TILE_SIZE_PX / TILE_SUBUNITS;
+    const layer = fogLayer(fog);
+    context.save();
+    context.transform(
+      camera.zoom, 0, 0, camera.zoom,
+      -camera.x * worldToBakedPx * camera.zoom, -camera.y * worldToBakedPx * camera.zoom,
+    );
+    context.drawImage(layer, 0, 0, width * TILE_SIZE_PX, height * TILE_SIZE_PX);
+    context.restore();
+  }
+
+  // A baked edge falloff that seats the field under the HUD. Per stage size, not per frame.
+  let vignette: HTMLCanvasElement | null = null;
+  let vignetteKey = '';
+  function drawVignette(): void {
+    if (stage.lowFidelity()) return;
+    const key = `${stage.w}x${stage.h}`;
+    if (!vignette || vignetteKey !== key) {
+      vignette = document.createElement('canvas');
+      vignette.width = 256;
+      vignette.height = 256;
+      const c = vignette.getContext('2d') as CanvasRenderingContext2D;
+      const g = c.createRadialGradient(128, 128, 92, 128, 128, 182);
+      g.addColorStop(0, 'rgba(0,0,0,0)');
+      g.addColorStop(1, 'rgba(0,0,0,0.30)');
+      c.fillStyle = g;
+      c.fillRect(0, 0, 256, 256);
+      vignetteKey = key;
     }
+    context.drawImage(vignette, 0, 0, stage.w, stage.h);
   }
 
   // ── Corruption / Avarice (grafted War Room idea): a bounded, localized crack-
@@ -1302,7 +1489,7 @@ export function makeView(cfg: ViewConfig): View {
       const tx = Number(tileKey.slice(0, sep)), ty = Number(tileKey.slice(sep + 1));
       const tilePos = tileToWorldCenter({ tx, ty });
       const s = worldToScreen(tilePos, camera);
-      if (s.sx < -100 || s.sx > canvas.width + 100 || s.sy < -100 || s.sy > canvas.height + 100) continue;
+      if (s.sx < -100 || s.sx > stage.w + 100 || s.sy < -100 || s.sy > stage.h + 100) continue;
 
       const bucket = Math.min(AVARICE_BUCKETS - 1, Math.floor(avarice * AVARICE_BUCKETS));
       let entry = corruptionCache.get(tileKey);
@@ -1417,11 +1604,12 @@ export function makeView(cfg: ViewConfig): View {
 
   // Shells in flight (FG-3): a bright tracer dot + short motion trail.
   function drawProjectiles() {
+    const fog = getFog?.();
     for (const e of simState.store.all()) {
       const proj = e.components.projectile;
       const pos = e.components.position;
-      if (!proj || !pos) continue;
-      const p = worldToScreen(pos, camera);
+      if (!proj || !pos || !seenByViewer(e, fog)) continue;
+      const p = worldToScreen(interpolated(e, pos), camera);
       const dx = proj.target.wx - pos.wx, dy = proj.target.wy - pos.wy;
       const len = Math.hypot(dx, dy) || 1;
       const tx = p.sx - (dx / len) * 10 * camera.zoom;
@@ -1471,6 +1659,9 @@ export function makeView(cfg: ViewConfig): View {
         ? { wx: prevPos.wx + (pos.wx - prevPos.wx) * alpha, wy: prevPos.wy + (pos.wy - prevPos.wy) * alpha }
         : pos;
       const { sx, sy } = worldToScreen(interp, camera);
+      // Skip anything fully off screen (the biggest sprites reach ~1.5 tiles past centre).
+      const reach = TILE_SIZE_PX * 2.5 * camera.zoom;
+      if (sx < -reach || sy < -reach || sx > stage.w + reach || sy > stage.h + reach) { context.globalAlpha = 1; continue; }
 
       const team = e.components.faction?.team;
       const teamKey = team ?? 'neutral';
@@ -1593,7 +1784,7 @@ export function makeView(cfg: ViewConfig): View {
       const rally = entity.components.production?.rally;
       const points = rally ? [rally] : mv?.target ? [mv.target, ...(mv.orderQueue ?? [])] : [];
       if (!points.length) continue;
-      const start = worldToScreen(pos, camera);
+      const start = worldToScreen(interpolated(entity, pos), camera);
       context.strokeStyle = rally ? '#e8c985aa' : '#84cfed88';
       context.fillStyle = rally ? '#ffe0a0' : '#b4e7fa';
       context.beginPath(); context.moveTo(start.sx, start.sy);
@@ -1613,13 +1804,23 @@ export function makeView(cfg: ViewConfig): View {
   }
 
   function render() {
+    stage.begin(context);    // pending resize + the logical-to-device transform
     pruneHeadings();
     edgeScroll(frameDtMs);   // move mouse to a screen edge → scroll the view (C&C/RA)
+    keyScroll(frameDtMs);    // held arrow keys scroll continuously, at any frame rate
     clampCamera();  // keep the view on the map after any pan/zoom
     // Clear canvas
     context.fillStyle = '#000000';
-    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.fillRect(0, 0, stage.w, stage.h);
 
+    // The world, offset by any shake. The HUD below stays perfectly still.
+    context.save();
+    if (shake > 0.15) {
+      context.translate((Math.random() - 0.5) * 2 * shake, (Math.random() - 0.5) * 2 * shake);
+      shake *= Math.exp(-frameDtMs / 110);
+    } else {
+      shake = 0;
+    }
     drawTerrain();
     drawSlabs();
     drawCorruption(); // bounded Avarice crack-network alarm, ground layer
@@ -1627,42 +1828,47 @@ export function makeView(cfg: ViewConfig): View {
     drawProjectiles();
     drawEntities();
     drawParticles();
+    drawFog();
     drawRankChevrons();
     drawTeamShapeMarkers();
     drawOrderPlans();
     drawSelectionRings();
-    drawBoxSelection();
     drawConfirmationMarkers();
     drawHealthBars();
+    context.restore();
+
+    drawBoxSelection();
+    drawVignette();
     drawVictoryBanner();
     drawPlacementGhost();
     // Shardstorm tint (XP-5): the world turns violet while the storm howls.
     if (cfg.isStorm?.()) {
       context.fillStyle = 'rgba(140,100,220,0.10)';
-      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillRect(0, 0, stage.w, stage.h);
     }
 
     // The mission briefing owns the whole screen — hide the HUD behind it so the
     // COMMAND panel doesn't bleed past the briefing frame.
     const briefing = onboarding?.briefingActive() ?? false;
-    if (!briefing) { drawObjectivePointer(); hud.draw(); drawMinimap(); }
+    if (!briefing) { drawObjectivePointer(); hud.draw(); drawMinimap(); selectionPanel.draw(); }
 
     const hint = cfg.getCommandHint?.();
     if (!briefing && hint) {
       const field = battlefieldRect();
+      const lift = selectionPanel.bottomInset();
       context.save();
       context.fillStyle = '#0b1728ee';
-      context.fillRect(204, canvas.height - 33, field.w - 212, 27);
+      context.fillRect(204, stage.h - 33 - lift, field.w - 212, 27);
       context.fillStyle = '#ffe0a0'; context.font = '11px monospace';
       context.textAlign = 'left'; context.textBaseline = 'middle';
-      context.fillText(hint, 212, canvas.height - 19, field.w - 228);
+      context.fillText(hint, 212, stage.h - 19 - lift, field.w - 228);
       context.restore();
     }
 
     // Onboarding overlays (briefing + objective banner) sit on top of everything.
     if (onboarding) {
       onboarding.update(simState, confirmationMarkers ?? []);
-      onboarding.draw(context, canvas);
+      onboarding.draw(context, stage.w, stage.h, { fieldW: hud.panelRect().x, bottomInset: selectionPanel.bottomInset() });
     }
   }
 
@@ -1672,6 +1878,7 @@ export function makeView(cfg: ViewConfig): View {
     const dt = now - lastTime;
     lastTime = now;
     frameDtMs = Math.max(0, Math.min(dt, 100));
+    stage.noteFrame(dt);
     const visualScale = onboarding?.briefingActive() || (cfg.canRunTick && !cfg.canRunTick(simState.tick))
       ? 0 : getTimeScale?.() ?? 1;
     animationDtMs = frameDtMs * visualScale;
@@ -1741,8 +1948,10 @@ export function makeView(cfg: ViewConfig): View {
     },
     spriteBank: sprites,
     battlefieldRect,
-    hudButtonAt: (sx, sy) => hud.buttonAt(sx, sy),
-    hudAnyButtonAt: (sx, sy) => hud.anyButtonAt(sx, sy),
+    uiAt: (sx, sy) => selectionPanel.contains(sx, sy),
+    zoomFloor,
+    hudButtonAt: (sx, sy) => selectionPanel.buttonAt(sx, sy) ?? hud.buttonAt(sx, sy),
+    hudAnyButtonAt: (sx, sy) => selectionPanel.buttonAt(sx, sy) ?? hud.anyButtonAt(sx, sy),
     hudDeniedAt: (sx, sy) => hud.deniedAt(sx, sy),
     hudSetTab: (tab) => hud.setTab(tab),
     hudTurnPage: (tab, dir) => hud.turnPage(tab, dir),

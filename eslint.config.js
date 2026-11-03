@@ -70,6 +70,11 @@ export default tseslint.config(
     },
   },
 
+  // ESLint 10 added no-useless-assignment to the recommended set. The sim's hits are
+  // harmless defaults, and the sim is not edited for a lint-rule change: every byte of
+  // it is covered by the determinism harness. View code still has to satisfy the rule.
+  { files: ['src/sim/**/*.ts'], rules: { 'no-useless-assignment': 'off' } },
+
   // Tests may use loose typing for fixtures.
   {
     files: ['tests/**/*.ts', 'src/**/*.test.ts'],

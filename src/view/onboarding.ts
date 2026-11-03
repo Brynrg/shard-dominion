@@ -15,12 +15,12 @@ export interface Onboarding {
   /** Observe sim state each frame to advance the current objective. */
   update(state: SimState, markers: readonly ConfirmationMarker[]): void;
   /** Draw the briefing overlay and/or the objective banner on top of everything. */
-  draw(ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement): void;
+  draw(ctx: CanvasRenderingContext2D, W: number, H: number, layout?: { fieldW: number; bottomInset: number }): void;
 }
 
 interface Step { key: string; text: string }
 const STEPS: readonly Step[] = [
-  { key: 'select', text: 'LEFT-CLICK one of your units to select it (yellow ring)' },
+  { key: 'select', text: 'LEFT-CLICK one of your units to select it (glowing ring)' },
   { key: 'move',   text: 'RIGHT-CLICK to command: open ground = move, enemy = attack, Shard = mine' },
   { key: 'build',  text: 'Press B to build a BARRACKS; when READY, press B again and place it' },
   { key: 'train',  text: 'Press  T  to train Infantry from the Barracks — raise an army' },
@@ -49,6 +49,9 @@ const BRIEF_HINT = 'SCROLL: screen edge · wheel = zoom · radar click = jump';
 const BRIEF_HINT2 = 'A attack-move · S stop · Q army · Home base · Right-click / Esc cancels';
 // Shown instead of HOW TO PLAY once the player knows the controls (mission 3+).
 const BRIEF_HINT_SHORT = 'Hover a sidebar button for cost + requirements · the OBJECTIVES banner ticks off as you go.';
+
+const BRIEF_MAX_W = 860;
+const BRIEF_MAX_H = 640;
 
 export interface BriefingText {
   title: string;
@@ -83,7 +86,7 @@ function loadPortrait(story: readonly string[] | undefined): HTMLImageElement | 
   const name = portraitFor(story);
   if (!name || typeof Image === 'undefined') return null;
   const img = new Image();
-  img.src = `art/presentation/${name}.png`;
+  img.src = `art/presentation/${name}.webp`;
   return img; // drawn only once complete + decoded; a 404 just never completes
 }
 export interface ObjStatus { text: string; primary: boolean; complete: boolean }
@@ -149,15 +152,27 @@ export function makeOnboarding(
         if (done) step += 1; else break;
       }
     },
-    draw(ctx, canvas) {
-      const W = canvas.width, H = canvas.height;
-      if (briefing) { drawBriefing(ctx, W, H, pulse); return; }
+    draw(ctx, W, H, layout) {
+      if (briefing) {
+        // Dim the whole field, but hold the briefing to a readable measure: stretched
+        // across a widescreen window it left 40% of each line empty.
+        ctx.fillStyle = 'rgba(6,5,10,0.86)';
+        ctx.fillRect(0, 0, W, H);
+        const fw = Math.min(W, BRIEF_MAX_W), fh = Math.min(H, BRIEF_MAX_H);
+        ctx.save();
+        ctx.translate(Math.round((W - fw) / 2), Math.round((H - fh) / 2));
+        drawBriefing(ctx, fw, fh, pulse);
+        ctx.restore();
+        return;
+      }
+      // Banners centre on the open battlefield, not on the canvas under the sidebar.
+      const fieldW = layout?.fieldW ?? W;
       // Mission objectives (with live ✔/☐) take over the banner when available;
       // otherwise fall back to the staged control-tutorial steps.
       const objs = getObjectives?.() ?? [];
-      if (objs.length > 0) drawMissionObjectives(ctx, W, objs, pulse);
-      else drawObjectiveBanner(ctx, W, step, pulse);
-      drawCommMessages(ctx, W, H, getMessages?.() ?? []);
+      if (objs.length > 0) drawMissionObjectives(ctx, fieldW, objs, pulse);
+      else drawObjectiveBanner(ctx, fieldW, step, pulse);
+      drawCommMessages(ctx, fieldW, H - (layout?.bottomInset ?? 0), getMessages?.() ?? []);
     },
   };
 
@@ -168,7 +183,7 @@ export function makeOnboarding(
     const shown = msgs.slice(-3); // newest 3
     const wMax = Math.max(...shown.map(m => ctx.measureText(`${m.speaker}: ${m.text}`).width)) + 24;
     const lineH = 20;
-    const boxW = Math.min(W - 220, Math.max(320, wMax));
+    const boxW = Math.min(W - 24, Math.max(320, wMax));
     const x = (W - boxW) / 2, y = H - 64 - shown.length * lineH;
     ctx.fillStyle = 'rgba(8,12,18,0.85)';
     ctx.fillRect(x, y, boxW, shown.length * lineH + 10);
@@ -214,10 +229,6 @@ export function makeOnboarding(
   }
 
   function drawBriefing(ctx: CanvasRenderingContext2D, W: number, H: number, p: number): void {
-    // Dim the field behind the briefing.
-    ctx.fillStyle = 'rgba(6,5,10,0.86)';
-    ctx.fillRect(0, 0, W, H);
-
     // Framed panel.
     const pad = 46;
     ctx.strokeStyle = '#00e5ff';
@@ -282,7 +293,7 @@ export function makeOnboarding(
       y += 8;
       ctx.fillStyle = '#8894a4';
       ctx.font = '12px monospace';
-      ctx.fillText(BRIEF_HINT_SHORT, pad + 34, y); y += 18;
+      ctx.fillText(BRIEF_HINT_SHORT, pad + 34, y);
     }
 
     // Camera + control hints: fixed frame positions, always inside the frame.

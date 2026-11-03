@@ -320,8 +320,11 @@ export function facingToRow(angle: number, facings: number, facing0: 'north' | '
 function loadImage(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.onload = () => resolve(img);
+    img.decoding = 'async';
     img.onerror = () => reject(new Error(`sprite load failed: ${url}`));
+    // Finish decoding off the main thread BEFORE first draw, so a sheet arriving
+    // mid-battle cannot cause a hitch.
+    img.onload = () => { (img.decode ? img.decode() : Promise.resolve()).then(() => resolve(img), () => resolve(img)); };
     img.src = url;
   });
 }
@@ -336,8 +339,8 @@ export interface SpriteBank {
   /** XP-3 faction skins: map team key → faction id so delivered faction re-renders
    *  (e.g. `infantry__emberhand__move`) are preferred over the team paint. */
   setFactionIds(map: Record<string, string>): void;
-  /** Fetch a manifest of delivered sheets and install them (async, best-effort). */
-  loadManifest(baseUrl?: string): Promise<void>;
+  /** Stream the delivered sheets in, `wanted` ones first (async, best-effort). */
+  loadManifest(baseUrl?: string, wanted?: (sheet: string) => boolean): Promise<void>;
   /** Install a decoded sheet directly (used by loadManifest + tests). */
   installSheet(basename: string, img: CanvasImageSource, meta: SpriteMeta): void;
   /** Load the seamless terrain tileset (best-effort; missing tiles stay procedural). */
@@ -463,7 +466,7 @@ export function makeSpriteBank(teams: Record<string, TeamStyle>, neutral: TeamSt
       const names = ['sand', 'sand_2', 'deep_sand', 'dune', 'rock', 'impassable', 'shard_full', 'shard_mid', 'shard_low',
         'scorched', 'scorched_2', 'crystal_lattice', 'crystal_lattice_2'];
       await Promise.all(names.map(async (n) => {
-        try { terrainTiles.set(n, await loadImage(`${baseUrl}/terrain/terrain__${n}.png`)); } catch { /* stays procedural */ }
+        try { terrainTiles.set(n, await loadImage(`${baseUrl}/terrain/terrain__${n}.webp`)); } catch { /* stays procedural */ }
       }));
     },
     getTerrainTile(type, variant, density) {
@@ -483,21 +486,33 @@ export function makeSpriteBank(teams: Record<string, TeamStyle>, neutral: TeamSt
     getNamedTerrainTile(name) {
       return terrainTiles.get(name) ?? null;
     },
-    async loadManifest(baseUrl = 'art') {
+    async loadManifest(baseUrl = 'art', wanted) {
       let sheets: string[];
+      let metas: Record<string, SpriteMeta>;
       try {
         const res = await fetch(`${baseUrl}/manifest.json`, { cache: 'no-cache' });
         if (!res.ok) return; // no assets delivered yet → stay procedural
         const man = await res.json() as { sheets?: string[] };
         sheets = man.sheets ?? [];
+        const bundle = await fetch(`${baseUrl}/sprites.json`, { cache: 'no-cache' });
+        if (!bundle.ok) return;
+        metas = await bundle.json() as Record<string, SpriteMeta>;
       } catch { return; }
-      await Promise.all(sheets.map(async (p) => {
-        try {
-          const meta = await (await fetch(`${baseUrl}/${p}.json`, { cache: 'no-cache' })).json() as SpriteMeta;
-          const img = await loadImage(`${baseUrl}/${p}.png`);
-          installSheet(p, img, meta);
-        } catch { /* skip a bad/missing sheet, keep procedural for it */ }
-      }));
+      const first = wanted ? sheets.filter(wanted) : sheets;
+      const later = wanted ? sheets.filter(s => !wanted(s)) : [];
+      const pump = async (list: readonly string[], lanes: number): Promise<void> => {
+        let next = 0;
+        await Promise.all(Array.from({ length: lanes }, async () => {
+          while (next < list.length) {
+            const p = list[next++]!;
+            const meta = metas[p];
+            if (!meta) continue;
+            try { installSheet(p, await loadImage(`${baseUrl}/${p}.webp`), meta); } catch { /* keep procedural for it */ }
+          }
+        }));
+      };
+      await pump(first, 8);
+      await pump(later, 4); // background: never competes with the sheets on screen
     },
     drawUnit(ctx, kind, team, _weaponType, angle, sx, sy, frame, scale, anim = 'idle') {
       const u = U * scale;

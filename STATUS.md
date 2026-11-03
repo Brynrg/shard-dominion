@@ -1,11 +1,43 @@
-# Shard Dominion — Product Truth Table (v0.63, 2026-11-02)
+# Shard Dominion — Product Truth Table (v0.64, 2026-11-03)
 
 > The single current-state document. Three columns: what was promised, what is
 > implemented, what is machine-verified. The RFCs in `docs/` are HISTORICAL design
 > documents — this file supersedes their status lines.
-> Verification = 362 unit tests + 48 Playwright browser gates + the AI-vs-AI
+> Verification = 389 unit tests + 76 Playwright browser tests + the AI-vs-AI
 > balance harness (`BALANCE=1 npx vitest run tests/balance/sweep.test.ts`) + the
 > difficulty gate (`BALANCE_DIFFICULTY=1 npx vitest run tests/balance/difficulty.test.ts`).
+
+## v0.64 — MODERN DISPLAY (2026-11-03; implemented and tested, NOT committed or deployed)
+
+"Modernize this game", read as the platform and presentation layer. **`src/sim`, `src/loaders`
+and `data/` are byte-identical to v0.63**, so determinism, saves, replays, lockstep and balance
+are untouched by construction.
+
+Measured against the live v0.63 build (mission boot; frame rates on headless Chromium's CPU rasteriser, the worst case):
+
+| | v0.63 | v0.64 |
+|---|---|---|
+| Art downloaded on boot | 84.3 MB, 412 requests | 4.2 MB, 214 requests |
+| All sheets loaded | 3.1 s | 1.1 s |
+| JS heap after load | 307 MB | 11 MB |
+| Build size | 116 MB | 8.5 MB, 231 files |
+| 800×640 frame rate | 60 fps | 60 fps |
+| 1920×1080 | pillarboxed 800×600 upscale | fills the window, ~53 fps |
+
+| Change | Where | Verified |
+|---|---|---|
+| **Stage**: logical layout (height targets 720, so bigger windows show more field) separate from CSS and device pixels; sharp at any DPR; letterboxes only past 4:3 and 2.4:1; 800×600 CSS maps 1:1, unchanged. `auto` lowers resolution only if frames run long | `view/stage.ts`, every `canvas.width` user | `stage.test.ts`, `modern_display.spec.ts` |
+| **Art pipeline**: PNGs stay masters; `build_webp.py` bakes the chroma key to real alpha (was per-pixel at boot, with pink fringes), resamples to 256px/frame, writes WebP + one `sprites.json`. Sheets stream by priority; a late one never blocks play | `scripts/art-gen/build_webp.py`, `spritebank.ts`, `vite.config.ts` | `art_webp.test.ts`, `modern_display.spec.ts` |
+| **Rendering**: soft fog from a per-tile layer rebuilt per tick; additive particles from cached glows; ground-plane selection rings; health bars with a damage trail; overlays interpolated with their sprites; 2× terrain; restrained shake and vignette; off-screen culling; the slab pass went from tiles×entities per frame to entities | `renderer.ts` | full suite, frame-rate table |
+| **Fog honesty**: bars, chevrons, shells, shape markers, radar blips, cursor, combat effects and their sounds now follow the sprite rule (fog + cloak). In lockstep, the opponent's selection no longer draws | `renderer.ts`, `input.ts` | `modern_display.spec.ts` (hurt-enemy test with positive control); the rest by code review |
+| **HUD**: bottom selection panel (portrait, HP, stats, status; group grid, click narrows) and quick bar (army, idle, hero, live control groups), only with room (not at 800×600); taller sidebar means fewer pages; last map columns can scroll clear of the sidebar; radar jumps correct at any zoom; small maps fill wide windows | `selectionPanel.ts`, `hud.ts`, `renderer.ts` | `modern_display.spec.ts` |
+| **Input**: touch (tap, long-press, box drag, pinch/pan, two-finger deselect); held arrows scroll continuously; trackpad-proportional zoom | `input.ts` | `modern_input.spec.ts` via CDP touch |
+| **Settings**: interface size, resolution, fullscreen (Alt+Enter), shake, edge scroll, scroll speed, rebindable command keys with swap-on-clash | `settings.ts`, `settingsPanel.ts`, `keymap.ts` | `keymap.test.ts`, `settings.test.ts`, `modern_input.spec.ts` |
+| **Toolchain**: Vite 5→8, Vitest 2→5, TypeScript 5→6 (7 blocked by typescript-eslint), ESLint 9→10, Zod 3→4 (no contract file edited; clears the one production audit finding) | `package.json` | `verify`; `npm install --dry-run`, which is what the deploy runs |
+
+Not proven: touch on a physical tablet (`supportsMobile` stays false; phones are too small for
+the sidebar); a real two-seat lockstep match on this build; fullscreen in a headed browser;
+frame rate on low-end GPU hardware.
 
 ## v0.63 — ARMY FEEL (2026-11-02; research-driven improvement pass, deployed via the portal workflow)
 

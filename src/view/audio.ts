@@ -14,6 +14,10 @@
 export interface AudioEngine {
   /** Unlock/resume the AudioContext (call from a user-gesture handler). */
   resume(): void;
+  /** Silence everything without losing state (tab hidden). */
+  suspend(): void;
+  /** True once a context exists, i.e. a gesture already unlocked audio. */
+  started(): boolean;
   setVolume(v: number): void;
   getVolume(): number;
   setMuted(m: boolean): void;
@@ -255,6 +259,8 @@ export function makeAudioEngine(): AudioEngine {
       const c = ensure();
       if (c && c.state !== 'running') void c.resume();
     },
+    suspend() { if (ctx && ctx.state === 'running') void ctx.suspend(); },
+    started: () => ctx !== null,
     setVolume(v: number) { volume = Math.max(0, Math.min(1, v)); applyGain(); persist(); },
     getVolume: () => volume,
     setMuted(m: boolean) { muted = m; applyGain(); persist(); },

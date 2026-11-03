@@ -1,5 +1,21 @@
 # PROGRESS — Shard Dominion
 
+## v0.64 modern display — 2026-11-03
+
+User request: "Can you modernize this game?" Scoped to the view and tooling layers; `src/sim`,
+`src/loaders` and `data/` are unchanged. Details and measurements: top of `STATUS.md`.
+
+- Found by measuring: `imageSmoothingQuality='high'` over 512-1024px frames cost 13 vs 54 fps at
+  1080p on a CPU rasteriser. Fixed at the source by resampling sheets, not only by a cheaper filter.
+- Found by the art check: sheets with existing transparency went black when keyed; keying now
+  only ever removes alpha.
+- Found by an independent review: nine defects, all confirmed and fixed (overscroll dead at the
+  zoom floor, zoom drift at the floor, opponent selection and cloak leaks, hidden-fight effects,
+  unfireable modified bindings, touch tap beside a friendly, box drags lost over the panel,
+  three-finger camera jump, stuck arrow on macOS).
+- Local coder lane (`cheap`) drafted `stage.test.ts`, accurate apart from limits I had specified
+  wrongly; its second file in the same call was cut off and finished by hand.
+
 ## Gameplay and controls review — 2026-09-23
 
 User request: deeply review the game and improve gameplay and user controls.

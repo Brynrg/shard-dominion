@@ -6,12 +6,16 @@ import type { ConstructionOutput } from '../sim/systems/construction.js';
 import type { Refinement } from '../loaders/refinements.js';
 import { SIM_TICK_RATE } from '../sim/loop.js';
 import { chamferedRectPath, shatterFacetRect, hashStr } from './facet.js';
-import { itemsForTab, pageOf, pageCount, type MenuTab, type MenuItem } from './buildMenu.js';
+import { itemsForTab, pageOf, pageCount, ROWS_PER_PAGE, type MenuTab, type MenuItem } from './buildMenu.js';
 import type { UnitDef } from '../loaders/units.js';
 import type { StructureDef } from '../loaders/structures.js';
+import type { Stage } from './stage.js';
 
 export interface HUDConfig {
   canvas: HTMLCanvasElement;
+  stage: Stage;
+  /** The key a sidebar command currently answers to (rebindable). */
+  commandKey?: (id: 'attack' | 'stop' | 'army') => string;
   simState: SimState;
   /** The side this screen belongs to (FG-7 multiplayer seats; default 'player'). */
   viewerTeam?: 'player' | 'enemy';
@@ -54,7 +58,8 @@ export type BuildAction = string;
 const PANEL_W = 184;
 const PANEL_PAD = 8;
 const PANEL_Y = 8;
-const PANEL_H = 574;
+/** The classic panel height: the design minimum, and exact at a 600-tall stage. */
+const PANEL_MIN_H = 574;
 /** Extra height claimed below the panel for the STORAGE FULL banner. */
 const PANEL_FOOTER_H = 26;
 
@@ -90,7 +95,10 @@ export function makeHUD(cfg: HUDConfig): {
   /** Per-tab scroll position (RA's sidebar arrows). Kept per tab so switching back
    *  to UNITS lands where you left it. */
   const tabPage: Record<MenuTab, number> = { base: 0, def: 0, units: 0, tech: 0 };
-  const { canvas, simState } = cfg;
+  const { canvas, stage, simState } = cfg;
+  // The sidebar grows with the window. Extra height becomes extra rows per page, so a
+  // tall display pages through the roster less.
+  const panelHeight = (): number => Math.max(PANEL_MIN_H, stage.h - PANEL_Y - PANEL_FOOTER_H);
   const viewerTeam = cfg.viewerTeam ?? 'player';
   const cargoCapacity = cfg.cargoCapacity ?? 600;
   const ctx = canvas.getContext('2d');
@@ -209,10 +217,13 @@ export function makeHUD(cfg: HUDConfig): {
     const key = `${Math.round(w)}x${Math.round(h)}`;
     if (panelTexture && panelTextureKey === key) return panelTexture;
     const cv = document.createElement('canvas');
-    cv.width = Math.max(1, Math.round(w)); cv.height = Math.max(1, Math.round(h));
+    const lw = Math.max(1, Math.round(w)), lh = Math.max(1, Math.round(h));
+    // Baked at 2×: the panel now renders on real display pixels.
+    cv.width = lw * 2; cv.height = lh * 2;
     const c = cv.getContext('2d') as CanvasRenderingContext2D;
-    c.fillStyle = '#0e1015'; c.fillRect(0, 0, cv.width, cv.height);
-    shatterFacetRect(c, 0, 0, cv.width, cv.height, {
+    c.scale(2, 2);
+    c.fillStyle = '#0e1015'; c.fillRect(0, 0, lw, lh);
+    shatterFacetRect(c, 0, 0, lw, lh, {
       seed: hashStr(`hud-panel|${key}`), facetScale: 48, baseColor: '#17202b', valueJitter: 0.025, jitter: 0.4,
     });
     panelTexture = cv; panelTextureKey = key;
@@ -226,7 +237,7 @@ export function makeHUD(cfg: HUDConfig): {
     context.save();
     chamferedRectPath(context, x, y, w, h, 12);
     context.clip();
-    context.drawImage(panelFillTexture(w, h), x, y);
+    context.drawImage(panelFillTexture(w, h), x, y, w, h);
     context.fillStyle = 'rgba(6,7,10,0.32)'; // depth wash so text stays legible over the facets
     context.fillRect(x, y, w, h);
     context.restore();
@@ -292,12 +303,14 @@ export function makeHUD(cfg: HUDConfig): {
     }
     context.strokeStyle = !enabled ? '#3a3d46' : (progress > 0 ? COLORS.success : hovered ? '#8fd6ff' : '#4a6a8a');
     context.lineWidth = 1; context.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
-    // hotkey chip
-    context.fillStyle = enabled ? COLORS.highlight : '#4a4a52';
-    context.fillRect(x + 5, y + 6, 18, 18);
-    context.fillStyle = enabled ? '#0e1014' : '#2a2a30';
+    // hotkey chip (not every item has a key; an empty chip just looks broken)
     context.font = 'bold 13px monospace'; context.textBaseline = 'top';
-    context.fillText(item.key, x + 10, y + 9);
+    if (item.key) {
+      context.fillStyle = enabled ? COLORS.highlight : '#4a4a52';
+      context.fillRect(x + 5, y + 6, 18, 18);
+      context.fillStyle = enabled ? '#0e1014' : '#2a2a30';
+      context.fillText(item.key, x + 10, y + 9);
+    }
     // name + cost
     context.font = '13px monospace';
     context.fillStyle = enabled ? COLORS.text : '#6d6d75';
@@ -324,8 +337,8 @@ export function makeHUD(cfg: HUDConfig): {
     // zone (QA: browsing build buttons dragged the camera right).
     panelRect(): { x: number; y: number; w: number; h: number } {
       return {
-        x: canvas.width - PANEL_W - PANEL_PAD, y: PANEL_Y,
-        w: PANEL_W + PANEL_PAD, h: PANEL_H + PANEL_FOOTER_H,
+        x: stage.w - PANEL_W - PANEL_PAD, y: PANEL_Y,
+        w: PANEL_W + PANEL_PAD, h: panelHeight() + PANEL_FOOTER_H,
       };
     },
     setTab(tab: MenuTab): void { activeTab = tab; },
@@ -376,9 +389,9 @@ export function makeHUD(cfg: HUDConfig): {
 
       // ── Right-edge command panel ────────────────────────────────────────────
       const pw = PANEL_W;
-      const px = canvas.width - pw - PANEL_PAD;
+      const px = stage.w - pw - PANEL_PAD;
       const py = PANEL_Y;
-      const ph = PANEL_H; // fits 10 build rows + repair row + footer
+      const ph = panelHeight(); // classic: 8 build rows + pager + action rows + footer
       drawPanel(px, py, pw, ph);
 
       // Title bar.
@@ -520,7 +533,7 @@ export function makeHUD(cfg: HUDConfig): {
           e.components.faction?.team === viewerTeam &&
           e.components.faction?.faction === 'processing_plant' &&
           (e.components.health?.hp ?? 1) > 0);
-        const perPage = 8;
+        const perPage = 8 + Math.floor((ph - PANEL_MIN_H) / 38);
         const totalPages = Math.max(1, Math.ceil(refs.length / perPage));
         if (tabPage.tech >= totalPages) tabPage.tech = 0;
         const shown = refs.slice(tabPage.tech * perPage, tabPage.tech * perPage + perPage);
@@ -580,9 +593,10 @@ export function makeHUD(cfg: HUDConfig): {
       // units cannot fit a fixed 9-row panel.
       const allItems: MenuItem[] = activeTab === 'tech' ? []
         : itemsForTab(activeTab as MenuTab, cfg.units ?? [], cfg.structures ?? [], fid);
-      const totalPages = pageCount(allItems);
+      const rowsPerPage = ROWS_PER_PAGE + Math.floor((ph - PANEL_MIN_H) / 34);
+      const totalPages = pageCount(allItems, rowsPerPage);
       if (tabPage[activeTab] >= totalPages) tabPage[activeTab] = 0;
-      const menu = activeTab === 'tech' ? [] : pageOf(allItems, tabPage[activeTab]);
+      const menu = activeTab === 'tech' ? [] : pageOf(allItems, tabPage[activeTab], rowsPerPage);
       const standing = (id: string): boolean => cfg.hasStructure?.(id) ?? false;
       let tooltipFor: { item: MenuItem; y: number; missing: string[]; tierOk: boolean; shownCost: number } | null = null;
       for (const item of menu) {
@@ -670,7 +684,7 @@ export function makeHUD(cfg: HUDConfig): {
         const lineH = 15;
         const tipH = 12 + lines.length * lineH;
         const tx0 = px - TIP_W - 6;                       // left of the sidebar
-        const ty0 = Math.max(8, Math.min(tooltipFor.y, canvas.height - tipH - 8));
+        const ty0 = Math.max(8, Math.min(tooltipFor.y, stage.h - tipH - 8));
         context.fillStyle = 'rgba(8,10,16,0.96)';
         context.fillRect(tx0, ty0, TIP_W, tipH);
         context.strokeStyle = '#4a6a8a';
@@ -761,6 +775,7 @@ export function makeHUD(cfg: HUDConfig): {
             context.font = 'bold 12px monospace'; context.textBaseline = 'top';
             context.fillText(`${ab.key}  ${ab.name}`, px + 16, by + 7);
             const right = ready ? 'READY' : `${Math.ceil(ticksLeft / SIM_TICK_RATE)}s`;
+            context.font = 'bold 10px monospace'; // long ability names used to run into this label
             context.fillStyle = ready ? COLORS.success : '#ffe9b0';
             context.fillText(right, px + 8 + bw - 8 - context.measureText(right).width, by + 7);
             by += 30;
@@ -813,7 +828,8 @@ export function makeHUD(cfg: HUDConfig): {
       if (!abilityBarShown) {
         context.fillStyle = '#8894a4';
         context.font = '10px monospace';
-        const commands = [['attack', 'A ATTACK'], ['stop', 'S STOP'], ['army', 'Q ARMY']] as const;
+        const keyOf = (id: 'attack' | 'stop' | 'army', fallback: string): string => (cfg.commandKey?.(id) ?? fallback).toUpperCase();
+        const commands = [['attack', `${keyOf('attack', 'a')} ATTACK`], ['stop', `${keyOf('stop', 's')} STOP`], ['army', `${keyOf('army', 'q')} ARMY`]] as const;
         const selected = simState.store.all().filter(e => e.components.selection?.selected && e.components.faction?.team === viewerTeam).length;
         for (let i = 0; i < commands.length; i++) {
           const [id, label] = commands[i]!;

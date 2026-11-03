@@ -12,6 +12,11 @@ const MIN_ZOOM = 0.55, MAX_ZOOM = 2.6;
 import type { StructureDef } from '../loaders/structures.js';
 import type { SimState } from '../sim/state.js';
 
+/** What the shared click handlers read: a real MouseEvent, or a tap from the touch layer. */
+type ClickLike = Pick<MouseEvent, 'clientX' | 'clientY' | 'button' | 'shiftKey' | 'preventDefault'>;
+const LONG_PRESS_MS = 450;
+const TAP_SLOP_PX = 12;
+
 /** Command intents queued from input. All coordinates are WORLD space.
  *  `team` (FG-7): the acting side — omitted = 'player' (single-player). In
  *  multiplayer the lockstep layer tags every intent with its seat's team so ONE
@@ -106,6 +111,8 @@ export interface InputHandlers {
   getAttackMoveMode(): boolean;
   hasTargetMode(): boolean;
   getCommandHint(): string | null;
+  /** Held arrow keys as a unit direction (the renderer scrolls continuously). */
+  getKeyPan(): { dx: number; dy: number };
 }
 
 export function makeInputHandlers(
@@ -150,8 +157,18 @@ export function makeInputHandlers(
     enabled(): boolean;
     battlefield(): { x: number; y: number; w: number; h: number };
     visible?(pos: WorldPos): boolean;
+    /** Logical stage size: the coordinate space all hit-tests work in. */
+    stage?: { readonly w: number; readonly h: number };
+    /** True over on-field UI that must swallow clicks (selection panel, quick bar). */
+    uiAt?(sx: number, sy: number): boolean;
+    /** Lowest zoom the view allows (the map must fill the window). */
+    minZoom?(): number;
+    /** Rebindable commands: raw key → the canonical key the switch below expects. */
+    translateKey?(raw: string): string | null;
   },
 ): InputHandlers {
+  const stageW = (): number => controls?.stage?.w ?? canvas.width;
+  const stageH = (): number => controls?.stage?.h ?? canvas.height;
   let selectStart: ScreenPos | null = null;
   let selectCurrent: ScreenPos | null = null;
   let placementMode: { structureId: string; tile: TilePos } | null = null;
@@ -164,6 +181,8 @@ export function makeInputHandlers(
   let abilityArmed: string | null = null;              // W4: targeted hero ability armed → next click is the point
   let lastClick: { at: number; sx: number; sy: number } | null = null; // dblclick detect
   let lastKeyTap: { key: string; at: number } | null = null;           // double-tap recall → centre camera
+  const heldArrows = new Set<string>();                                // continuous keyboard scroll
+  let lastTouchAt = -Infinity;                                         // see onContextMenu
 
   function hasTargetMode(): boolean {
     return !!(placementMode || attackMoveMode || abilityArmed || superweaponArmed || strikeArmed);
@@ -176,6 +195,7 @@ export function makeInputHandlers(
   }
   function onBattlefield(pos: ScreenPos): boolean {
     const r = controls?.battlefield();
+    if (controls?.uiAt?.(pos.sx, pos.sy)) return false;
     return !r || (pos.sx >= r.x && pos.sy >= r.y && pos.sx < r.x + r.w && pos.sy < r.y + r.h);
   }
   function blocked(): boolean { return !!briefing?.active() || controls?.enabled() === false; }
@@ -186,7 +206,7 @@ export function makeInputHandlers(
     const base = simStateRef?.store.all().find(e => e.components.faction?.team === viewerTeam
       && e.components.faction.faction === 'construction_yard');
     if (!base?.components.position) return;
-    const rect = controls?.battlefield() ?? { x: 0, y: 0, w: canvas.width, h: canvas.height };
+    const rect = controls?.battlefield() ?? { x: 0, y: 0, w: stageW(), h: stageH() };
     const point = screenToWorld({ sx: rect.x + rect.w / 2, sy: rect.y + rect.h / 2 }, camera);
     panCamera(base.components.position.wx - point.wx, base.components.position.wy - point.wy);
   }
@@ -206,8 +226,8 @@ export function makeInputHandlers(
     if (n === 0) return;
     const z = camera.zoom;
     Object.assign(camera, {
-      x: sumX / n - (canvas.width / 2 / z) * WORLD_PER_PX,
-      y: sumY / n - (canvas.height / 2 / z) * WORLD_PER_PX,
+      x: sumX / n - (stageW() / 2 / z) * WORLD_PER_PX,
+      y: sumY / n - (stageH() / 2 / z) * WORLD_PER_PX,
       zoom: z,
     });
   }
@@ -235,6 +255,24 @@ export function makeInputHandlers(
 
   function doBuildAction(action: string): void {
     const [kind, id] = action.split(':');
+    // Selection panel + quick bar: the same intents the keyboard and field clicks use.
+    if (kind === 'pick' && id) {
+      const pos = simStateRef?.store.get(Number(id) as Parameters<SimState['store']['get']>[0])?.components.position;
+      if (pos) queue.push({ type: 'select', target: pos });
+      return;
+    }
+    if (kind === 'group' && id) {
+      cancelTargetMode();
+      if (!isDoubleTap(id)) queue.push({ type: 'recall-group', group: Number(id) });
+      return;
+    }
+    if (kind === 'quick') {
+      cancelTargetMode();
+      const tap = id === 'army' ? 'q' : id === 'idle' ? 'i' : 'o';
+      if (isDoubleTap(tap)) return;
+      queue.push({ type: id === 'army' ? 'select-army' : id === 'idle' ? 'select-idle-harvester' : 'select-hero' });
+      return;
+    }
     if (kind === 'command') {
       cancelTargetMode();
       if (id === 'attack') attackMoveMode = true;
@@ -280,6 +318,7 @@ export function makeInputHandlers(
       for (const e of simStateRef.store.all()) {
         const p = e.components.position;
         if (!p || (controls?.visible && !controls.visible(p))) continue;
+        if (e.components.stealth?.cloaked && e.components.faction?.team !== viewerTeam) continue;
         if (Math.hypot(p.wx - w.wx, p.wy - w.wy) < 180) { // ~0.7 tile
           const team = e.components.faction?.team;
           if (team === viewerTeam) own = true; else if (team === (viewerTeam === 'player' ? 'enemy' : 'player')) enemy = true;
@@ -294,7 +333,7 @@ export function makeInputHandlers(
   //    already applies cam.zoom, so we just mutate the live camera object. ──────────
   function zoomAt(sx: number, sy: number, factor: number): void {
     const before = screenToWorld({ sx, sy }, camera);
-    const z = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, camera.zoom * factor));
+    const z = Math.max(MIN_ZOOM, controls?.minZoom?.() ?? 0, Math.min(MAX_ZOOM, camera.zoom * factor));
     // Keep the world point under the cursor fixed as zoom changes.
     Object.assign(camera, { x: before.wx - (sx / z) * WORLD_PER_PX, y: before.wy - (sy / z) * WORLD_PER_PX, zoom: z });
   }
@@ -303,25 +342,26 @@ export function makeInputHandlers(
     if (blocked()) return;
     const pos = getMousePos(e);
     if (!onBattlefield(pos)) return;
-    zoomAt(pos.sx, pos.sy, e.deltaY < 0 ? 1.12 : 1 / 1.12);
+    // Proportional, so a trackpad's small deltas zoom smoothly; one mouse notch (±100)
+    // is the same ±12% step as before. Pixels vs lines is normalised by deltaMode.
+    const delta = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+    zoomAt(pos.sx, pos.sy, Math.exp(-Math.max(-240, Math.min(240, delta)) * 0.00113));
   }
   function scaleXY(): { sx: number; sy: number } {
     const rect = canvas.getBoundingClientRect();
-    return { sx: rect.width > 0 ? canvas.width / rect.width : 1, sy: rect.height > 0 ? canvas.height / rect.height : 1 };
+    return { sx: rect.width > 0 ? stageW() / rect.width : 1, sy: rect.height > 0 ? stageH() / rect.height : 1 };
   }
   // End a middle-drag even if the button is released outside the canvas.
   function onWindowMouseUp(e: MouseEvent): void { if (e.button === 1) panLast = null; if (e.button === 0 && e.target !== canvas) resetGesture(); }
   // Cursor left the canvas → stop edge-scroll (clear the tracked cursor).
   function onMouseLeave(): void { lastCursor = null; panLast = null; }
 
-  function getMousePos(e: MouseEvent): ScreenPos {
+  function getMousePos(e: Pick<MouseEvent, 'clientX' | 'clientY'>): ScreenPos {
     const rect = canvas.getBoundingClientRect();
-    // Map CSS-pixel cursor coords → the canvas's INTERNAL pixel space. The canvas
-    // renders at a fixed 800×600 backing store but is displayed at whatever size CSS
-    // (or the portal iframe) gives it, so we must scale by width/height ratios — else
-    // every click lands at the wrong world point and selection silently fails.
-    const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
-    const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
+    // Map CSS-pixel cursor coords → the LOGICAL stage space every hit-test works in.
+    // The display size and the real backing pixels both vary independently of it.
+    const scaleX = rect.width > 0 ? stageW() / rect.width : 1;
+    const scaleY = rect.height > 0 ? stageH() / rect.height : 1;
     return { sx: (e.clientX - rect.left) * scaleX, sy: (e.clientY - rect.top) * scaleY };
   }
 
@@ -341,7 +381,7 @@ export function makeInputHandlers(
     return false;
   }
 
-  function onMouseDown(e: MouseEvent): void {
+  function onMouseDown(e: ClickLike): void {
     if (controls?.enabled() === false) return;
     canvas.focus();
     if (e.button === 1) { // middle button → grab-drag pan
@@ -392,7 +432,7 @@ export function makeInputHandlers(
     if (placementMode) placementMode.tile = screenToTile(pos, camera);
   }
 
-  function onMouseMove(e: MouseEvent): void {
+  function onMouseMove(e: Pick<MouseEvent, 'clientX' | 'clientY'>): void {
     if (blocked()) { resetGesture(); return; }
     if (panLast) { // middle-drag pan: shift the camera opposite the drag (grab feel)
       const s = scaleXY();
@@ -409,18 +449,25 @@ export function makeInputHandlers(
     selectCurrent = pos;
   }
 
-  function onMouseUp(e: MouseEvent): void {
+  function onMouseUp(e: ClickLike): void {
     if (blocked()) { resetGesture(); return; }
     if (e.button === 1 || panLast) { panLast = null; return; } // end middle-drag pan
     if (!selectStart) return;
     e.preventDefault();
     const start = selectStart;
-    const end = getMousePos(e);
+    const released = getMousePos(e);
     selectStart = null;
     selectCurrent = null;
 
-    if (!onBattlefield(end)) return;
-    const dragDistance = Math.sqrt((end.sx - start.sx) ** 2 + (end.sy - start.sy) ** 2);
+    const dragDistance = Math.hypot(released.sx - start.sx, released.sy - start.sy);
+    // A plain click off the field is nothing. A drag that started on the field and ends
+    // over a panel is still a box: stop it at the field's edge instead of discarding it.
+    if (!onBattlefield(released) && dragDistance < 5) return;
+    const field = controls?.battlefield();
+    const end: ScreenPos = field ? {
+      sx: Math.max(field.x, Math.min(field.x + field.w, released.sx)),
+      sy: Math.max(field.y, Math.min(field.y + field.h, released.sy)),
+    } : released;
     if (dragDistance < 5) {
       // Single click → check if in placement mode
       if (placementMode) {
@@ -486,8 +533,11 @@ export function makeInputHandlers(
     }
   }
 
-  function onContextMenu(e: MouseEvent): void {
+  function onContextMenu(e: ClickLike, fromTouchLayer = false): void {
     e.preventDefault();
+    // Mobile browsers raise their own contextmenu on long-press; the touch layer
+    // already handled that press, and must not issue the order twice.
+    if (!fromTouchLayer && performance.now() - lastTouchAt < 800) return;
     if (blocked()) return;
     if (hasTargetMode()) { cancelTargetMode(); return; }
     // RA (v0.55): right-click on a sidebar button CANCELS — a structure job
@@ -524,16 +574,24 @@ export function makeInputHandlers(
     }
   }
 
+  const onNativeContextMenu = (e: MouseEvent): void => onContextMenu(e);
+
   function onKeyDown(e: KeyboardEvent): void {
+    // macOS sends no keyup for keys released while Cmd is down: a held arrow would stick.
+    if (e.key === 'Meta') clearHeld();
     if (blocked() || e.defaultPrevented) return;
     const target = e.target;
     if (target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(target.tagName))) return;
     if ((e.ctrlKey || e.metaKey || e.altKey) && !(/^[1-9]$/.test(e.key) && !e.altKey)) return;
-    if (e.repeat && !e.key.startsWith('Arrow')) return;
+    if (e.repeat) { if (e.key.startsWith('Arrow')) e.preventDefault(); return; }
+    if (e.key.startsWith('Arrow')) heldArrows.add(e.key); // the renderer scrolls while held
     const pan = 64; // world units per keypress
     let dx = 0;
     let dy = 0;
-    switch (e.key) {
+    // Rebound commands arrive here as their canonical key. A default key whose command
+    // moved elsewhere comes back null and skips straight to the build hotkeys below.
+    const key = controls?.translateKey ? controls.translateKey(e.key) ?? '' : e.key;
+    switch (key) {
       case 'ArrowLeft': dx = -pan; break;
       case 'ArrowRight': dx = pan; break;
       case 'ArrowUp': dy = -pan; break;
@@ -631,6 +689,146 @@ export function makeInputHandlers(
     panCamera(dx, dy); // pure view action — never enters the sim
   }
 
+  function onKeyUp(e: KeyboardEvent): void { heldArrows.delete(e.key); }
+  function clearHeld(): void { heldArrows.clear(); }
+  function getKeyPan(): { dx: number; dy: number } {
+    if (blocked()) return { dx: 0, dy: 0 };
+    const dx = (heldArrows.has('ArrowRight') ? 1 : 0) - (heldArrows.has('ArrowLeft') ? 1 : 0);
+    const dy = (heldArrows.has('ArrowDown') ? 1 : 0) - (heldArrows.has('ArrowUp') ? 1 : 0);
+    const len = Math.hypot(dx, dy) || 1;
+    return { dx: dx / len, dy: dy / len };
+  }
+
+  // ── Touch: tap selects or orders · long-press orders · one-finger drag box-selects ·
+  //    two fingers pan and pinch-zoom · two-finger tap deselects. Everything funnels
+  //    into the same click handlers, so touch can never diverge from the mouse rules.
+  const touches = new Map<number, { x: number; y: number }>();
+  let touchMode: 'none' | 'tap' | 'box' | 'gesture' = 'none';
+  let touchOrigin: { x: number; y: number } | null = null;
+  let longPress: number | undefined;
+  let pinch: { dist: number; cx: number; cy: number; at: number; moved: boolean } | null = null;
+
+  const fakeClick = (x: number, y: number, button: number): ClickLike =>
+    ({ clientX: x, clientY: y, button, shiftKey: false, preventDefault: () => undefined });
+  function pinchOf(): { dist: number; cx: number; cy: number } {
+    const [a, b] = [...touches.values()];
+    return { dist: Math.hypot(a!.x - b!.x, a!.y - b!.y), cx: (a!.x + b!.x) / 2, cy: (a!.y + b!.y) / 2 };
+  }
+  function clearLongPress(): void {
+    if (longPress !== undefined) window.clearTimeout(longPress);
+    longPress = undefined;
+  }
+  /** The nearest thing the viewer can see under a finger is theirs. An enemy beside your
+   *  own unit must read as the enemy, or a tap in a close fight drops the selection. */
+  function ownEntityNearestAt(world: WorldPos): boolean {
+    let best = 200;
+    let own = false;
+    for (const en of simStateRef?.store.all() ?? []) {
+      const p = en.components.position;
+      const team = en.components.faction?.team;
+      if (!p || !team || team === 'neutral') continue;
+      if (controls?.visible && !controls.visible(p)) continue;
+      if (en.components.stealth?.cloaked && team !== viewerTeam) continue;
+      const d = Math.hypot(p.wx - world.wx, p.wy - world.wy);
+      if (d < best) { best = d; own = team === viewerTeam; }
+    }
+    return own;
+  }
+  function hasOwnSelection(): boolean {
+    return (simStateRef?.store.all() ?? []).some(en => en.components.selection?.selected && en.components.faction?.team === viewerTeam);
+  }
+  // No hover and no right button on touch: with units selected, a tap on anything but
+  // your own units is the order; otherwise a tap is a plain click.
+  function touchTap(x: number, y: number): void {
+    const pos = getMousePos({ clientX: x, clientY: y });
+    const plain = briefing?.active() || hasTargetMode() || !!hud?.anyButtonAt?.(pos.sx, pos.sy)
+      || !onBattlefield(pos) || minimap?.jump(pos.sx, pos.sy)
+      || !hasOwnSelection() || ownEntityNearestAt(screenToWorld(pos, camera));
+    if (plain) {
+      onMouseDown(fakeClick(x, y, 0));
+      onMouseUp(fakeClick(x, y, 0));
+    } else {
+      onContextMenu(fakeClick(x, y, 2), true);
+    }
+  }
+  function onPointerDown(e: PointerEvent): void {
+    if (e.pointerType !== 'touch') return;
+    e.preventDefault(); // also stops the browser's emulated mouse events for this touch
+    lastTouchAt = performance.now();
+    canvas.setPointerCapture?.(e.pointerId);
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (touches.size === 1) {
+      touchMode = 'tap';
+      touchOrigin = { x: e.clientX, y: e.clientY };
+      clearLongPress();
+      longPress = window.setTimeout(() => {
+        longPress = undefined;
+        if (touchMode !== 'tap' || !touchOrigin) return;
+        touchMode = 'none';
+        navigator.vibrate?.(12);
+        onContextMenu(fakeClick(touchOrigin.x, touchOrigin.y, 2), true);
+      }, LONG_PRESS_MS);
+    } else if (touches.size === 2) {
+      clearLongPress();
+      selectStart = null; selectCurrent = null; // a started box yields to the gesture
+      touchMode = 'gesture';
+      pinch = { ...pinchOf(), at: performance.now(), moved: false };
+    }
+  }
+  function onPointerMove(e: PointerEvent): void {
+    if (e.pointerType !== 'touch' || !touches.has(e.pointerId)) return;
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (touchMode === 'gesture' && touches.size >= 2 && pinch) {
+      if (blocked()) return;
+      const now = pinchOf();
+      const s = scaleXY();
+      if (Math.hypot(now.cx - pinch.cx, now.cy - pinch.cy) > 3 || Math.abs(now.dist - pinch.dist) > 3) pinch.moved = true;
+      Object.assign(camera, {
+        x: camera.x - ((now.cx - pinch.cx) * s.sx * WORLD_PER_PX) / camera.zoom,
+        y: camera.y - ((now.cy - pinch.cy) * s.sy * WORLD_PER_PX) / camera.zoom,
+        zoom: camera.zoom,
+      });
+      if (pinch.dist > 0) {
+        const at = getMousePos({ clientX: now.cx, clientY: now.cy });
+        zoomAt(at.sx, at.sy, now.dist / pinch.dist);
+      }
+      pinch = { ...now, at: pinch.at, moved: pinch.moved };
+    } else if (touchMode === 'tap' && touchOrigin) {
+      if (Math.hypot(e.clientX - touchOrigin.x, e.clientY - touchOrigin.y) <= TAP_SLOP_PX) return;
+      clearLongPress();
+      touchMode = 'box';
+      onMouseDown(fakeClick(touchOrigin.x, touchOrigin.y, 0));
+      onMouseMove({ clientX: e.clientX, clientY: e.clientY });
+    } else if (touchMode === 'box') {
+      onMouseMove({ clientX: e.clientX, clientY: e.clientY });
+    }
+  }
+  function onPointerUp(e: PointerEvent): void {
+    if (e.pointerType !== 'touch' || !touches.has(e.pointerId)) return;
+    lastTouchAt = performance.now();
+    touches.delete(e.pointerId);
+    clearLongPress();
+    if (touchMode === 'tap') touchTap(e.clientX, e.clientY);
+    else if (touchMode === 'box') onMouseUp(fakeClick(e.clientX, e.clientY, 0));
+    else if (touchMode === 'gesture' && pinch && !pinch.moved && performance.now() - pinch.at < 300 && !blocked()) {
+      queue.push({ type: 'deselect' });
+      pinch.moved = true; // the second finger lifting must not deselect again
+    }
+    // A third finger lifting changes which pair is measured: re-anchor, or the camera jumps.
+    if (touchMode === 'gesture' && touches.size >= 2 && pinch) pinch = { ...pinchOf(), at: pinch.at, moved: pinch.moved };
+    if (touches.size === 0) {
+      touchMode = 'none'; touchOrigin = null; pinch = null;
+      lastCursor = null; // touch has no hover: nothing may edge-scroll after it
+    } else if (touchMode !== 'gesture') {
+      touchMode = 'none';
+    }
+  }
+  function onPointerCancel(e: PointerEvent): void {
+    touches.delete(e.pointerId);
+    clearLongPress();
+    if (touches.size === 0) { touchMode = 'none'; touchOrigin = null; pinch = null; resetGesture(); }
+  }
+
   // Expose placement mode control
   function setPlacementMode(structureId: string | null): void {
     if (structureId) {
@@ -639,7 +837,7 @@ export function makeInputHandlers(
       const structure = structures.find((s) => s.id === structureId);
       if (structure) {
         // Start placement mode at center of screen
-        const centerScreen: ScreenPos = { sx: canvas.width / 2, sy: canvas.height / 2 };
+        const centerScreen: ScreenPos = { sx: stageW() / 2, sy: stageH() / 2 };
         const tile = screenToTile(centerScreen, camera);
         placementMode = { structureId, tile };
       }
@@ -654,10 +852,16 @@ export function makeInputHandlers(
 
   return {
     start(): void {
+      canvas.addEventListener('pointerdown', onPointerDown);
+      canvas.addEventListener('pointermove', onPointerMove);
+      canvas.addEventListener('pointerup', onPointerUp);
+      canvas.addEventListener('pointercancel', onPointerCancel);
+      window.addEventListener('keyup', onKeyUp);
+      window.addEventListener('blur', clearHeld);
       canvas.addEventListener('mousedown', onMouseDown);
       canvas.addEventListener('mousemove', onMouseMove);
       canvas.addEventListener('mouseup', onMouseUp);
-      canvas.addEventListener('contextmenu', onContextMenu);
+      canvas.addEventListener('contextmenu', onNativeContextMenu);
       canvas.addEventListener('wheel', onWheel, { passive: false });
       canvas.addEventListener('mouseleave', onMouseLeave);
       window.addEventListener('mouseup', onWindowMouseUp);
@@ -665,6 +869,12 @@ export function makeInputHandlers(
       window.addEventListener('keydown', onKeyDown);
     },
     stop(): void {
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', clearHeld);
       canvas.removeEventListener('mousedown', onMouseDown);
       canvas.removeEventListener('mousemove', onMouseMove);
       canvas.removeEventListener('wheel', onWheel);
@@ -672,7 +882,7 @@ export function makeInputHandlers(
       window.removeEventListener('mouseup', onWindowMouseUp);
       window.removeEventListener('blur', resetGesture);
       canvas.removeEventListener('mouseup', onMouseUp);
-      canvas.removeEventListener('contextmenu', onContextMenu);
+      canvas.removeEventListener('contextmenu', onNativeContextMenu);
       window.removeEventListener('keydown', onKeyDown);
     },
     getSelectionBox() {
@@ -689,6 +899,7 @@ export function makeInputHandlers(
     hasConYard,
     setSimState,
     getCursor: () => lastCursor,
+    getKeyPan,
     getAttackMoveMode: () => attackMoveMode,
     hasTargetMode,
     getCommandHint: () => placementMode ? 'Place structure · Right-click / Esc cancels'

@@ -4,6 +4,8 @@
 // each match starts from a clean sim — no in-page teardown to leak listeners.
 
 import './presentation.css';
+import { makeSettings } from './settings.js';
+import { showSettingsPanel } from './settingsPanel.js';
 
 export interface CampaignProgress { version: number; completed: string[]; bonus?: Record<string, number>; heroKills?: number; reserve?: number }
 const PROGRESS_KEY = 'shardDominion.campaign';
@@ -268,7 +270,7 @@ function overlay(): HTMLDivElement {
 // the gradient alone — visually identical to today's flat dim, so no art = no change.
 function backdrop(el: HTMLDivElement, name: string): void {
   el.style.background =
-    `linear-gradient(90deg, rgba(5,12,22,0.9), rgba(5,12,22,0.48) 42%, rgba(5,12,22,0.08)), url("art/presentation/${name}.png") center / cover no-repeat #080e18`;
+    `linear-gradient(90deg, rgba(5,12,22,0.9), rgba(5,12,22,0.48) 42%, rgba(5,12,22,0.08)), url("art/presentation/${name}.webp") center / cover no-repeat #080e18`;
 }
 
 // An act-card banner (mission select). Removes itself unless the art exists.
@@ -276,7 +278,7 @@ function actCard(name: string): HTMLImageElement {
   const img = document.createElement('img');
   img.className = 'sd-act-card';
   img.alt = name.replace(/_/g, ' ');
-  img.src = `art/presentation/${name}.png`;
+  img.src = `art/presentation/${name}.webp`;
   img.style.cssText = 'display:block;width:340px;max-width:86vw;margin:10px auto 6px;border:1px solid rgba(0,229,255,0.4);border-radius:4px;';
   img.onerror = (): void => img.remove();
   return img;
@@ -317,6 +319,9 @@ export function showTitleMenu(onSelect: (missionId: string | { _challenge: strin
   panel.appendChild(skirmish);
   panel.appendChild(challenges);
   panel.appendChild(multi);
+  const settingsBtn = button('⚙  SETTINGS');
+  settingsBtn.onclick = () => showSettingsPanel({ settings: makeSettings() });
+  panel.appendChild(settingsBtn);
   const footer = document.createElement('div');
   footer.className = 'sd-title-footer';
   footer.textContent = 'BUILD YOUR BASE. COMMAND YOUR FACTION.';
@@ -375,6 +380,8 @@ export interface PauseOpts {
   /** EVA announcer voice toggle (v0.52, persisted). */
   getEvaVoice?: () => boolean;
   setEvaVoice?: (on: boolean) => void;
+  /** Display, camera, and key-binding preferences. */
+  onSettings?: () => void;
   audio: { getVolume(): number; setVolume(v: number): void; isMuted(): boolean; setMuted(m: boolean): void };
   getSpeed: () => number;
   setSpeed: (s: number) => void;
@@ -485,7 +492,8 @@ export function showPauseMenu(o: PauseOpts): () => void {
     '<b>Heroes:</b> F1/F2 abilities; right-click or Esc cancels targeting.',
     '<b>Build:</b> select a sidebar item, wait for READY, click it again and place. Right-click its button to cancel/refund.',
     '<b>Camera:</b> arrows, screen edges, middle-drag, mouse-wheel zoom; radar click jumps.',
-    '<b>Match:</b> P pauses, M mutes, +/− changes speed.',
+    '<b>Touch:</b> tap selects, or orders when units are selected; long-press orders; drag box-selects; two fingers pan and pinch-zoom; two-finger tap deselects.',
+    '<b>Match:</b> P pauses, M mutes, +/− changes speed, Alt+Enter toggles fullscreen.',
     '<b>Tactics:</b> protect harvesters, expand power before factories, and use multiple production buildings to train in parallel.',
   ].map(line => `<p style="margin:6px 0">${line}</p>`).join('');
   guide.appendChild(tips);
@@ -493,6 +501,11 @@ export function showPauseMenu(o: PauseOpts): () => void {
 
   const resume = button('▶  RESUME', true);
   resume.onclick = () => o.onResume();
+  if (o.onSettings) {
+    const settingsBtn = button('⚙  SETTINGS');
+    settingsBtn.onclick = () => o.onSettings!();
+    panel.appendChild(settingsBtn);
+  }
   if (o.onSave) {
     const save = button('💾 SAVE MATCH');
     save.onclick = () => { o.onSave!(); save.textContent = '💾 SAVED ✓'; };

@@ -11,7 +11,7 @@ test('presentation art decodes and title remains usable at desktop and narrow si
     const result: string[] = [];
     for (const name of names) {
       const img = new Image();
-      img.src = `art/presentation/${name}.png`;
+      img.src = `art/presentation/${name}.webp`;
       await img.decode();
       if (img.naturalWidth >= 512 && img.naturalHeight >= 512) result.push(name);
     }
