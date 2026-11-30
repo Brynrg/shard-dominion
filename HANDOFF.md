@@ -3,6 +3,21 @@
 > Paste into a fresh Claude Code session, or read cold. Orientation + current state + how to work.
 > Deep per-slice history lives in `PROGRESS.md`; read it too. (Old bake-off-era handoff → `HANDOFF.bakeoff-era.md`.)
 
+## ⭐ v0.65 IRON-MERIDIAN PORT (2026-11-30 — READ FIRST; on `main`, deployed through the portal workflow)
+Consolidation round: iron-meridian retires into shard-dominion (portal: hidden + redirectTo),
+and its four UX wins are ported first. All view-level, no sim/state/format changes:
+- **Space = last-event jump** — centres the freshest radar attack ping; falls back to the own-team
+  selection, then to the Home/base centre. Ping source is the v0.63 radar pings themselves
+  (`latestAttackPing()` on the View, freshest `until` wins); fed through a new optional `hooks.pingAt`.
+- **',' / '.' camera bookmark** — '.' returns to the stored centre whatever else happened; '.' before
+  the first bookmark behaves like Home. Fixed keys (added to `RESERVED`, survive a reset).
+- **F5 / F9 quicksave / quickload** — same FG-6 v2 payload as the pause-menu SAVE (history key
+  `shardDominion.saves`, cap 5); F9 loads, stays on this mission if there is nothing to load, and
+  continues through the existing `?continue=1` fast-forward path. Pause-menu SAVE now shares
+  `quickSave()`. Keys are fixed, not rebindable (F-keys are outside `bindableKeys`).
+- Tests: `tests/unit/iron_port_hotkeys.test.ts` (node-env harness with a tiny window stub drives the
+  keydown switch; 5 gates). Suite after the port: 395 unit + Playwright live gates green.
+
 ## ⭐ v0.64 MODERN DISPLAY (2026-11-03 — READ FIRST; on `main`, deployed through the portal workflow)
 Widescreen/high-DPI stage (`src/view/stage.ts`: all layout is LOGICAL, never `canvas.width`),
 derived art (`scripts/art-gen/build_webp.py`: re-run after any art import), selection panel,

@@ -547,6 +547,11 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
     translateKey: (raw) => translateKey(raw, settings.get().keys),
     battlefield: () => view.battlefieldRect(),
     visible: pos => { const t = worldToTile(pos); return fogSystem.visible.has(`${t.tx},${t.ty}`); },
+  }, {
+    // iron-meridian port hooks: Space-jump reads the radar's freshest ping; F5/F9 reach the FG-6 saves.
+    pingAt: () => view.latestAttackPing(),
+    quickSave: () => quickSave(),
+    quickLoad: () => quickLoad(),
   });
   // ── Continue (FG-6): replay the saved command log tick-for-tick, then go live.
   // Determinism makes the fast-forward EXACT (same mission + same log → same state).
@@ -613,6 +618,39 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
     }
   }
 
+  // Quicksave (F5): the EXACT payload the pause-menu Save writes, lifted so the
+  // keyboard can reach it without opening the menu. Format is FG-6's (v2 log replay).
+  const quickSave = (): void => {
+    try {
+      bootState.choice = mission.choice ? localStorage.getItem(`shardDominion.choice.${mission.id}`) : null;
+      const payload = {
+        version: 2, missionId: mission.id, faction: playerFaction, difficulty,
+        tick: state.tick, log: intentLog,
+        boot: bootState, // TP-4: bonus + deployment + choice reproduce on continue
+      };
+      localStorage.setItem('shardDominion.save', JSON.stringify(payload));
+      // XP-7 replay history: last 5 saves, newest first.
+      try {
+        const hist = JSON.parse(localStorage.getItem('shardDominion.saves') ?? '[]') as { label: string; payload: unknown }[];
+        hist.unshift({ label: `${mission.name} · tick ${state.tick}`, payload });
+        localStorage.setItem('shardDominion.saves', JSON.stringify(hist.slice(0, 5)));
+      } catch { /* ignore */ }
+    } catch { /* storage unavailable */ }
+  };
+  // Quickload (F9): reload into the FG-6 continue replay — but only when the saved
+  // board is THIS mission; a foreign save would silently replace the match.
+  const quickLoad = (): void => {
+    try {
+      const raw = localStorage.getItem('shardDominion.save');
+      if (!raw) return;
+      const s = JSON.parse(raw) as { missionId?: string };
+      if (s.missionId !== mission.id) return;
+      const url = new URL(location.href); // keep mission/challenge/mp params intact
+      url.searchParams.set('continue', '1');
+      location.href = url.toString();
+    } catch { /* storage unavailable */ }
+  };
+
   // ── Pause menu + hotkeys (FG-1): P/Esc pause, −/+ game speed. View-level only —
   // the time scale gates tick accumulation; the sim itself never sees wall-clock.
   const togglePause = (): void => {
@@ -635,23 +673,7 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
           settings,
           hotkeyOwner: (key) => itemForHotkey(key, units, structures, teamFactions.player.id)?.name ?? null,
         }),
-        onSave: () => {
-          try {
-            bootState.choice = mission.choice ? localStorage.getItem(`shardDominion.choice.${mission.id}`) : null;
-            const payload = {
-              version: 2, missionId: mission.id, faction: playerFaction, difficulty,
-              tick: state.tick, log: intentLog,
-              boot: bootState, // TP-4: bonus + deployment + choice reproduce on continue
-            };
-            localStorage.setItem('shardDominion.save', JSON.stringify(payload));
-            // XP-7 replay history: last 5 saves, newest first.
-            try {
-              const hist = JSON.parse(localStorage.getItem('shardDominion.saves') ?? '[]') as { label: string; payload: unknown }[];
-              hist.unshift({ label: `${mission.name} · tick ${state.tick}`, payload });
-              localStorage.setItem('shardDominion.saves', JSON.stringify(hist.slice(0, 5)));
-            } catch { /* ignore */ }
-          } catch { /* storage unavailable */ }
-        },
+        onSave: quickSave,
       });
     } else {
       closePauseMenu?.();

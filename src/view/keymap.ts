@@ -17,7 +17,7 @@ export const COMMANDS: readonly { id: CommandId; label: string; key: string }[] 
 ];
 
 const DEFAULTS = new Map(COMMANDS.map(c => [c.id, c.key]));
-const RESERVED = new Set(['p', 'm', '+', '=', '-', ' ', 'tab', 'enter', 'escape', 'home', 'shift', 'control', 'alt', 'meta']);
+const RESERVED = new Set(['p', 'm', '+', '=', '-', ' ', ',', '.', 'tab', 'enter', 'escape', 'home', 'shift', 'control', 'alt', 'meta']);
 
 /** The key a command currently answers to. */
 export function keyFor(id: CommandId, bindings: KeyBindings): string {

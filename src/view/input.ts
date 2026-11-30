@@ -166,6 +166,9 @@ export function makeInputHandlers(
     /** Rebindable commands: raw key → the canonical key the switch below expects. */
     translateKey?(raw: string): string | null;
   },
+  /** iron-meridian port: view-side glue the keyboard needs but the sim must never
+   *  see — the radar's freshest event for Space-jump, and the quicksave round-trip. */
+  hooks?: { pingAt?(): { wx: number; wy: number } | null; quickSave?(): void; quickLoad?(): void },
 ): InputHandlers {
   const stageW = (): number => controls?.stage?.w ?? canvas.width;
   const stageH = (): number => controls?.stage?.h ?? canvas.height;
@@ -181,6 +184,7 @@ export function makeInputHandlers(
   let abilityArmed: string | null = null;              // W4: targeted hero ability armed → next click is the point
   let lastClick: { at: number; sx: number; sy: number } | null = null; // dblclick detect
   let lastKeyTap: { key: string; at: number } | null = null;           // double-tap recall → centre camera
+  let bookmark: { x: number; y: number } | null = null;                // ',' sets / '.' jumps (iron-meridian port)
   const heldArrows = new Set<string>();                                // continuous keyboard scroll
   let lastTouchAt = -Infinity;                                         // see onContextMenu
 
@@ -213,8 +217,8 @@ export function makeInputHandlers(
 
   // Double-tap a recall key (1-9 / Q / I / O) → centre the camera on the current
   // selection (WC3 feel). Pure view action: reads selection, writes the camera.
-  function centerOnOwnSelection(): void {
-    if (!simStateRef) return;
+  function centerOnOwnSelection(): boolean {
+    if (!simStateRef) return false;
     let sumX = 0, sumY = 0, n = 0;
     for (const e of simStateRef.store.all()) {
       if (!e.components.selection?.selected) continue;
@@ -223,13 +227,32 @@ export function makeInputHandlers(
       if (!p) continue;
       sumX += p.wx; sumY += p.wy; n++;
     }
-    if (n === 0) return;
+    if (n === 0) return false;
     const z = camera.zoom;
     Object.assign(camera, {
       x: sumX / n - (stageW() / 2 / z) * WORLD_PER_PX,
       y: sumY / n - (stageH() / 2 / z) * WORLD_PER_PX,
       zoom: z,
     });
+    return true;
+  }
+
+  /** Iron-merge camera helpers (iron-meridian port): center a world point in the
+   *  live camera, in place — the same write pattern centerOnOwnSelection uses. */
+  function jumpToWorld(wx: number, wy: number): void {
+    const z = camera.zoom;
+    Object.assign(camera, {
+      x: wx - (stageW() / 2 / z) * WORLD_PER_PX,
+      y: wy - (stageH() / 2 / z) * WORLD_PER_PX,
+    });
+  }
+  /** The world point currently at the centre of the view (inverse of jumpToWorld). */
+  function cameraCenter(): { x: number; y: number } {
+    const z = camera.zoom;
+    return {
+      x: camera.x + (stageW() / 2 / z) * WORLD_PER_PX,
+      y: camera.y + (stageH() / 2 / z) * WORLD_PER_PX,
+    };
   }
 
   /** True (and swallows the intent) when this press is the second tap of a
@@ -677,6 +700,22 @@ export function makeInputHandlers(
         }
         return;
       }
+      case ' ': // Last-event jump (iron-meridian port): freshest radar ping, else army, else base.
+        e.preventDefault();
+        { const p = hooks?.pingAt?.();
+          if (p) jumpToWorld(p.wx, p.wy);
+          else if (!centerOnOwnSelection()) centerOnBase(); }
+        return;
+      case ',': // Set the camera bookmark to wherever the view is looking now.
+        e.preventDefault(); bookmark = cameraCenter(); return;
+      case '.': // Jump to bookmark; before the first set this behaves like Home.
+        e.preventDefault();
+        if (bookmark) jumpToWorld(bookmark.x, bookmark.y); else centerOnBase();
+        return;
+      case 'F5': // Quicksave — the same payload the pause menu writes (FG-6 format).
+        e.preventDefault(); hooks?.quickSave?.(); return;
+      case 'F9': // Quickload — only for THIS mission; a foreign board would replace it.
+        e.preventDefault(); hooks?.quickLoad?.(); return;
       default: {
         // Phase C1: build/train hotkeys are DATA. Each key used to need its own
         // hardcoded case here, so a new unit stayed unreachable from the keyboard

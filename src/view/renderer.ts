@@ -173,6 +173,8 @@ export interface View {
   centerOn(wx: number, wy: number): void;
   /** v0.63: glide the camera to a world position (scripted mission beats). */
   panTo(wx: number, wy: number): void;
+  /** Freshest attack ping for the Space last-event jump; null while the radar is quiet. */
+  latestAttackPing(): { wx: number; wy: number } | null;
   /** The radar minimap rect in canvas pixels (for input hit-testing). */
   minimapRect(): { x: number; y: number; w: number; h: number };
   /** If (sx,sy) is inside the minimap, recentre the camera there and return true. */
@@ -211,6 +213,14 @@ export function makeView(cfg: ViewConfig): View {
   // "under attack" blip). Throttled per area; expiry on the animation clock.
   const attackPings: { wx: number; wy: number; until: number }[] = [];
   const PING_FRAMES = 60 * 4;
+  // Space-jump wants WHERE the freshest action was. Refreshed pings keep their slot
+  // but bump `until`, so freshest = max until, not last pushed (expired ones are
+  // pruned by the radar draw each frame).
+  function latestAttackPing(): { wx: number; wy: number } | null {
+    let best: { wx: number; wy: number; until: number } | null = null;
+    for (const pg of attackPings) if (!best || pg.until > best.until) best = pg;
+    return best ? { wx: best.wx, wy: best.wy } : null;
+  }
   const camera: Camera = {
     x: mapCenterWorld.wx - (stage.w / 2) * (TILE_SUBUNITS / TILE_SIZE_PX),
     y: mapCenterWorld.wy - (stage.h / 2) * (TILE_SUBUNITS / TILE_SIZE_PX),
@@ -1957,6 +1967,7 @@ export function makeView(cfg: ViewConfig): View {
     hudTurnPage: (tab, dir) => hud.turnPage(tab, dir),
     hudButtonRect: (action) => hud.rectOf(action),
     hudOverlaps: () => hud.overlappingActions(),
+    latestAttackPing,
     minimapRect,
     minimapJump(sx: number, sy: number): boolean {
       if (onboarding?.briefingActive()) return false;
