@@ -49,6 +49,10 @@ export interface HUDConfig {
 // HQ upgrade ladder (view-side mirror of construction_yard.tierUpgrades).
 const HQ_UPGRADES = [{ toTier: 2, cost: 1000, seconds: 30 }, { toTier: 3, cost: 2000, seconds: 45 }];
 
+/** Typical harvester turnaround, seconds (load a field + drive + dock). Matches the
+ *  tuned economy (dockRate 40/s on a 240 cargo ≈ one delivered load per 6s). */
+const HARVEST_CYCLE_SECONDS = 6;
+
 /** A build-menu button hit-test result: `"train:infantry"`, `"build:barracks"`, … */
 export type BuildAction = string;
 
@@ -406,6 +410,19 @@ export function makeHUD(cfg: HUDConfig): {
       context.fillStyle = '#ffd34a';
       context.font = 'bold 20px monospace';
       context.fillText(`◈ ${credits}`, px + 10, py + 28);
+
+      // Income estimate (small, under the credits): how fast the viewer's harvesters
+      // are expected to deliver, in credits/s. Derived from live cargo only — the
+      // same numbers the cargo bar shows, never a sim-side stat.
+      if (harvester) {
+        const cycleSeconds = HARVEST_CYCLE_SECONDS;
+        const rate = harvester.capacity > 0
+          ? harvester.capacity / cycleSeconds
+          : 0;
+        context.fillStyle = '#a8b8c8';
+        context.font = 'bold 11px monospace';
+        context.fillText(`≈ ${rate.toFixed(1)}/s harvest`, px + 10, py + 50);
+      }
 
       // Sine-pulsed amber divider (Obsidian Bloom HUD chrome): a thin glowing rule
       // under the resource readout, contextual amber — the ONE new pulse element,

@@ -229,7 +229,8 @@ export function makeCommandSystem(queue: { drain(): CommandIntent[] }, structure
             } else if (intent.target) {
               // Single click → select the closest entity within a small hitbox, deselect the rest.
               let closest: ReturnType<typeof state.store.all>[number] | null = null;
-              let closestDist = TILE_SUBUNITS * 0.75; // hitbox radius
+              let closestDist = TILE_SUBUNITS * 1.25; // hitbox radius (v0.66: 0.75→1.25 tiles —
+              // a click near a moving harvester used to fall through at normal zoom)
               for (const e of state.store.all()) {
                 const pos = e.components.position;
                 if (!pos || e.components.faction?.team !== actor) continue; // own side only (FG-7)

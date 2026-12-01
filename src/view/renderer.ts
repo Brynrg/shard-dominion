@@ -1452,9 +1452,9 @@ export function makeView(cfg: ViewConfig): View {
       vignette.width = 256;
       vignette.height = 256;
       const c = vignette.getContext('2d') as CanvasRenderingContext2D;
-      const g = c.createRadialGradient(128, 128, 92, 128, 128, 182);
+      const g = c.createRadialGradient(128, 128, 96, 128, 128, 182);
       g.addColorStop(0, 'rgba(0,0,0,0)');
-      g.addColorStop(1, 'rgba(0,0,0,0.30)');
+      g.addColorStop(1, 'rgba(0,0,0,0.22)');
       c.fillStyle = g;
       c.fillRect(0, 0, 256, 256);
       vignetteKey = key;

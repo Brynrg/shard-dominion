@@ -11,7 +11,7 @@
   "multiplayer": "realtime-server",
   "multiplayerProvider": "websocket-relay",
   "emoji": "🎮",
-  "version": "0.65.0",
+  "version": "0.65.1",
   "assetsDocumented": true,
   "assetLicenseSummary": "All assets project-generated, no third-party files: unit/building sprites via xAI Grok Imagine, presentation illustrations via OpenAI image generation, terrain code-drawn, audio procedural. See ASSETS.md."
 }

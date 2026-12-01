@@ -50,10 +50,17 @@ export function computeStage(input: StageInput): StageMetrics {
   const viewW = Math.max(1, input.viewW);
   const viewH = Math.max(1, input.viewH);
   const aspect = viewW / viewH;
+  // Fill rules: below the classic 4:3 floor the box stays 4:3 wide (the one letterbox
+  // case); past ultrawide the box caps at 2.4:1 (pillarbox). In between, a TALL
+  // window (e.g. 390×844 phone portrait) fills its height exactly — so a 720-tall
+  // desktop window draws 1280×720 with NO black side margins — while a SHORT wide
+  // window keeps its 4:3-shaped box at full width instead of overflowing above the
+  // viewport. Integer-friendly sizes (800×600, 1920×1080, …) resolve to whole ratios.
   let cssW = viewW;
   let cssH = viewH;
   if (aspect < MIN_ASPECT) cssH = viewW / MIN_ASPECT;
   else if (aspect > MAX_ASPECT) cssW = viewH * MAX_ASPECT;
+  else if (aspect < 800 / MIN_LOGICAL_H) cssH = viewH;
   cssW = Math.max(1, Math.floor(cssW));
   cssH = Math.max(1, Math.floor(cssH));
 
