@@ -713,8 +713,8 @@ export function makeHUD(cfg: HUDConfig): {
         by += 30;
       }
 
-      // Legend (footer) — yields to the rows above whenever they reach down to it.
-      if (by <= py + ph - 70) {
+      // Legend (footer) — yields when the rows above reach down to it (4 = the last row's gap).
+      if (by - 4 <= py + ph - 68) {
         const keyOf = (id: 'attack' | 'stop' | 'army', fallback: string): string => (cfg.commandKey?.(id) ?? fallback).toUpperCase();
         for (const [i, [id, fallback, label]] of ([['attack', 'a', 'Attack'], ['stop', 's', 'Stop'], ['army', 'q', 'Army']] as const).entries()) {
           const x = bx + i * 57, y = py + ph - 68;
