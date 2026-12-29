@@ -19,7 +19,7 @@ export function unitMotion(kind: string, action: 'idle' | 'moving' | 'firing', s
   const stride = seconds * Math.PI * (infantry ? 8 : 6);
   const air = AIRCRAFT.has(kind);
   const moving = action === 'moving';
-  const recoilPhase = Math.max(0, Math.min(1, seconds / 0.22));
+  const recoilPhase = Math.max(0, Math.min(1, seconds / 0.28));
   const recoil = action === 'firing' ? Math.sin(Math.PI * recoilPhase) * Math.pow(1 - recoilPhase, 2) * (infantry ? 2 : 5) : 0;
   return {
     bob: air ? Math.sin(seconds * 2.1) * 1.8 : moving ? -Math.abs(Math.sin(stride)) * (infantry ? 0.9 : 0.35) : 0,
