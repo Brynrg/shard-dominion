@@ -12,7 +12,7 @@
   "multiplayerProvider": "websocket-relay",
   "emoji": "🎮",
   "multiplayerExperimental": true,
-  "version": "0.65.2",
+  "version": "0.66.0",
   "assetsDocumented": true,
-  "assetLicenseSummary": "All assets project-generated, no third-party files: unit/building sprites via xAI Grok Imagine, presentation illustrations via OpenAI image generation, terrain code-drawn, audio procedural. See ASSETS.md."
+  "assetLicenseSummary": "Art project-generated: unit, building and terrain art via Cursor's image generation tool, presentation illustrations via OpenAI image generation, audio procedural. One third-party file set: the Rajdhani font (SIL Open Font License 1.1). See ASSETS.md."
 }

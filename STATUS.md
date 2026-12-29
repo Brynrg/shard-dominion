@@ -7,7 +7,7 @@
 > balance harness (`BALANCE=1 npx vitest run tests/balance/sweep.test.ts`) + the
 > difficulty gate (`BALANCE_DIFFICULTY=1 npx vitest run tests/balance/difficulty.test.ts`).
 
-## Visual overhaul (2026-12-29; in review, not deployed)
+## v0.66.0 visual overhaul (2026-12-29)
 
 View and art only: `src/sim`, `src/loaders` and `data/` are unchanged.
 
