@@ -1,7 +1,7 @@
 // ── Shard Dominion multiplayer relay (FG-7) ─────────────────────────────────────
-// A THIN dumb pipe: rooms of two, forward everything, decide nothing. All game
-// logic lives in the deterministic client sim (lockstep); the relay never parses
-// commands, so it can never desync a match.
+// Rooms of two or four. The relay stamps every forwarded cmd/hash with the
+// sender's assigned slot so a peer cannot file commands under someone else's
+// seat. Game logic still lives in the deterministic client sim.
 //
 //   node server/relay.mjs [port]        → ws://<host>:8787 by default
 //
@@ -41,10 +41,13 @@ wss.on('connection', (sock) => {
       return;
     }
 
-    // Everything else (cmd bundles, hashes, resign) → forward to the other seat.
+    // Everything else (cmd bundles, hashes, resign) → stamp the sender slot and
+    // forward to the other seats. A claimed `seat` is never trusted.
     if (room !== null) {
+      if (msg && typeof msg === 'object') msg.seat = slot;
+      const payload = JSON.stringify(msg);
       const peers = rooms.get(room)?.peers ?? [];
-      for (const p of peers) if (p !== sock && p.readyState === 1) p.send(String(data));
+      for (const p of peers) if (p !== sock && p.readyState === 1) p.send(payload);
     }
   });
 

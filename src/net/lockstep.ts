@@ -11,6 +11,11 @@
 //   · Every HASH_EVERY ticks the seats exchange stateHash — any mismatch is a
 //     desync (impossible unless determinism broke) and the match halts loudly.
 //
+// Seat ownership: incoming cmd/hash frames are filed under the claimed seat only
+// after it is validated as a remote seat in range. Intents are retagged with that
+// seat so the command system derives team from seat, never from a sender-supplied
+// team field. Bundles that claim OUR seat are dropped (the relay never echoes).
+//
 // The transport is injected so tests can run two controllers over an in-memory
 // pipe with zero sockets.
 import type { CommandIntent } from '../view/input.js';
@@ -45,8 +50,16 @@ export interface Lockstep {
   status(): { desynced: boolean; peerLeft: boolean };
 }
 
+export function teamForSeat(seat: number): 'player' | 'enemy' {
+  return seat % 2 === 0 ? 'player' : 'enemy';
+}
+
+function stampIntent(intent: CommandIntent, seat: number): CommandIntent {
+  return { ...intent, seat, team: teamForSeat(seat) };
+}
+
 export function makeLockstep(seat: number, transport: Transport, seatCount = 2): Lockstep {
-  const team: 'player' | 'enemy' = seat % 2 === 0 ? 'player' : 'enemy';
+  const team: 'player' | 'enemy' = teamForSeat(seat);
   const allSeats = Array.from({ length: seatCount }, (_, i) => i); // XP-7: 2v2 = 4 seats
 
   // tick → per-seat bundles. A tick is runnable when BOTH seats are present.
@@ -66,14 +79,28 @@ export function makeLockstep(seat: number, transport: Transport, seatCount = 2):
     return b;
   }
 
+  function remoteSeat(claimed: unknown): number | null {
+    if (typeof claimed !== 'number' || !Number.isInteger(claimed)) return null;
+    if (claimed < 0 || claimed >= seatCount) return null;
+    if (claimed === seat) return null; // never accept a bundle claiming our own seat
+    return claimed;
+  }
+
   transport.onMessage((raw) => {
     let msg: Wire;
     try { msg = JSON.parse(raw) as Wire; } catch { return; }
     if (msg.type === 'cmd') {
-      bundleFor(msg.tick, msg.seat).push(...msg.intents);
+      const remote = remoteSeat(msg.seat);
+      if (remote === null) return;
+      if (!Number.isInteger(msg.tick) || msg.tick < 0) return;
+      const intents = Array.isArray(msg.intents) ? msg.intents.map(i => stampIntent(i, remote)) : [];
+      bundleFor(msg.tick, remote).push(...intents);
       // Mark the seat present for that tick even when the bundle is empty.
-      if (msg.intents.length === 0) bundleFor(msg.tick, msg.seat);
+      if (intents.length === 0) bundleFor(msg.tick, remote);
     } else if (msg.type === 'hash') {
+      const remote = remoteSeat(msg.seat);
+      if (remote === null) return;
+      if (!Number.isInteger(msg.tick) || msg.tick < 0) return;
       peerHashes.set(msg.tick, msg.hash);
       const mine = myHashes.get(msg.tick);
       if (mine !== undefined && mine !== msg.hash) desynced = true;
@@ -93,7 +120,7 @@ export function makeLockstep(seat: number, transport: Transport, seatCount = 2):
     team,
     submit(intent, currentTick): void {
       const at = currentTick + INPUT_DELAY_TICKS;
-      const tagged = { ...intent, team };
+      const tagged = stampIntent(intent, seat);
       const p = localPending.get(at) ?? [];
       p.push(tagged);
       localPending.set(at, p);

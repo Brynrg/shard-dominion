@@ -34,6 +34,16 @@ export interface StructureJob { structureId: string; ticksLeft: number; totalTic
  *  therefore multiplayer- and replay-safe. */
 export interface SuperweaponCharge { ticksLeft: number; totalTicks: number }
 
+/** Delayed orbital / superweapon splash. Lives on SimState so a pending strike
+ *  is hashed, saved, and replayed with the rest of the match. */
+export interface PendingStrike {
+  wx: number;
+  wy: number;
+  ticksLeft: number;
+  radius: number;
+  damage: number;
+}
+
 export interface SimState {
   /** Current tick (mutable; advanced by runTick). */
   tick: Tick;
@@ -51,6 +61,8 @@ export interface SimState {
   readonly structureBuild: Map<string, StructureJob>;
   /** Phase C3: superweapon cooldowns, keyed `${team}:${structureId}`. */
   readonly superweapons: Map<string, SuperweaponCharge>;
+  /** In-flight faction strikes and superweapon splashes (command system). */
+  readonly pendingStrikes: PendingStrike[];
 }
 
 export function makeSimState(cfg: SimConfig): SimState {
@@ -66,6 +78,7 @@ export function makeSimState(cfg: SimConfig): SimState {
     refinements: new Map<string, RefinementLedger>(),
     structureBuild: new Map<string, StructureJob>(),
     superweapons: new Map<string, SuperweaponCharge>(),
+    pendingStrikes: [],
   };
 }
 
@@ -92,46 +105,71 @@ export function stateHash(state: SimState): number {
   for (const e of state.store.all()) {
     ints.push(e.id);
     const p = e.components.position;
-    if (p) ints.push(p.wx, p.wy);
+    if (p) ints.push(Math.round(p.wx), Math.round(p.wy));
+    const vel = e.components.velocity;
+    if (vel) ints.push(q(vel.vx), q(vel.vy));
     const h = e.components.health;
     if (h) ints.push(q(h.hp), h.maxHp);
+    const fac = e.components.faction;
+    if (fac) ints.push(strCode(fac.team), strCode(fac.faction));
     const eco = e.components.economy;
-    if (eco) ints.push(q(eco.credits), eco.cells ?? 0, q(eco.minedTotal), eco.maxStorage);
+    if (eco) ints.push(q(eco.credits), eco.cells ?? 0, q(eco.minedTotal), eco.maxStorage, eco.refineryStorage);
     const m = e.components.movement;
     if (m) {
       ints.push(q(m.target?.wx), q(m.target?.wy), m.path.length, m.speed,
         m.flying ? 1 : 0, m.attackMove ? 1 : 0, m.boardTargetId ?? -1,
-        m.orderQueue?.length ?? 0);
+        m.orderQueue?.length ?? 0, q(m.groupSpeed), q(m.pathGoal?.wx), q(m.pathGoal?.wy));
+      for (const wp of m.path) ints.push(q(wp.wx), q(wp.wy));
       for (const w of m.orderQueue ?? []) ints.push(q(w.wx), q(w.wy), w.attackMove ? 1 : 0);
     }
     const c = e.components.combat;
-    if (c) ints.push(c.targetId ?? -1, c.cooldownRemaining, c.ammo ?? -1,
+    if (c) ints.push(c.targetId ?? -1, c.cooldownRemaining, c.ammo ?? -1, c.ammoMax ?? -1,
+      c.weaponId ? strCode(c.weaponId) : 0,
       c.stance === 'hold' ? 2 : c.stance === 'defensive' ? 1 : 0, c.revealedTicks ?? 0);
     const b = e.components.building;
-    if (b) ints.push(q(b.buildProgress), b.powered ? 1 : 0, b.repairing ? 1 : 0);
+    if (b) ints.push(q(b.buildProgress), b.powered ? 1 : 0, b.repairing ? 1 : 0,
+      b.onSlab ? 1 : 0, b.unfoldFast ? 1 : 0, b.blocksPath ? 1 : 0, b.teamPass ? 1 : 0);
     const t = e.components.tech;
     if (t) ints.push(t.tier, t.upgradingTo ?? -1, t.ticksLeft);
     const st = e.components.stealth;
     if (st) ints.push(st.cloaked ? 1 : 0, st.decloakTicks);
     const sh = e.components.shield;
-    if (sh) ints.push(q(sh.hp), sh.regenDelay);
+    if (sh) ints.push(q(sh.hp), sh.max, sh.regenDelay);
     const box = e.components.container;
-    if (box) { ints.push(box.stored.length); for (const u of box.stored) ints.push(q(u.hp)); }
+    if (box) { ints.push(box.capacity, box.stored.length); for (const u of box.stored) ints.push(strCode(u.kind), q(u.hp)); }
     const xp = e.components.experience;
-    if (xp) ints.push(xp.kills);
+    if (xp) ints.push(xp.kills, xp.rank);
     // W4 hero kit: ability cooldowns (sorted keys) + rally buff are authoritative state.
     const ab = e.components.ability;
     if (ab) { const keys = Object.keys(ab.cooldowns).sort(); ints.push(keys.length); for (const k of keys) ints.push(strCode(k), ab.cooldowns[k] ?? 0); }
     const bf = e.components.buff;
     if (bf) ints.push(q(bf.dmgBonus), bf.dmgUntilTick);
     const prod = e.components.production;
-    if (prod) { ints.push(prod.queue.length, q(prod.progress)); for (const k of prod.queue) ints.push(k.length); }
+    if (prod) {
+      ints.push(prod.queue.length, q(prod.progress), prod.current ? strCode(prod.current) : 0,
+        q(prod.rally?.wx), q(prod.rally?.wy));
+      for (const k of prod.queue) ints.push(strCode(k));
+    }
     const hv = e.components.harvest;
-    if (hv) ints.push(q(hv.cargo), hv.state === 'SEEK' ? 0 : hv.state === 'HARVEST' ? 1 : hv.state === 'RETURN' ? 2 : hv.state === 'DOCK' ? 3 : 4, hv.targetRefinery ?? -1);
+    if (hv) ints.push(q(hv.cargo), hv.state === 'SEEK' ? 0 : hv.state === 'HARVEST' ? 1 : hv.state === 'RETURN' ? 2 : hv.state === 'DOCK' ? 3 : 4,
+      hv.targetRefinery ?? -1, hv.targetTile?.tx ?? -1, hv.targetTile?.ty ?? -1);
     const pj = e.components.projectile;
-    if (pj) ints.push(pj.target.wx, pj.target.wy, pj.speed);
+    if (pj) ints.push(pj.target.wx, pj.target.wy, pj.speed, strCode(pj.weaponId), strCode(pj.sourceTeam));
     const pw = e.components.power;
-    if (pw) ints.push(pw.powerSupply, pw.powerDemand);
+    if (pw) ints.push(pw.powerSupply, pw.powerDemand, pw.powered ? 1 : 0);
+    const sel = e.components.selection;
+    if (sel) ints.push(sel.selected ? 1 : 0);
+    const arm = e.components.armor;
+    if (arm) ints.push(strCode(arm.armorClass));
+    const con = e.components.construction;
+    if (con) {
+      ints.push(con.queue.length, q(con.progress), con.currentStructureId ? strCode(con.currentStructureId) : 0);
+      for (const id of con.queue) ints.push(strCode(id));
+    }
+    const res = e.components.resource;
+    if (res) ints.push(q(res.cargo), res.capacity);
+    const ren = e.components.renderable;
+    if (ren) ints.push(strCode(ren.spriteId));
   }
   // RA build flow (v0.55): the sidebar structure jobs are authoritative state.
   for (const team of ['player', 'enemy']) {
@@ -144,6 +182,10 @@ export function stateHash(state: SimState): number {
   for (const k of swKeys) {
     const c = state.superweapons.get(k)!;
     ints.push(strCode(k), c.ticksLeft, c.totalTicks);
+  }
+  ints.push(state.pendingStrikes.length);
+  for (const st of state.pendingStrikes) {
+    ints.push(Math.round(st.wx), Math.round(st.wy), st.ticksLeft, Math.round(st.radius), st.damage);
   }
   // Shard density is gameplay-critical state (harvesting depletes it; regrowth/blooms
   // will write it) → fold it in, walked in sorted-key order so Map iteration order can't

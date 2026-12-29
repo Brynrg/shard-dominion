@@ -17,6 +17,11 @@ export interface WorldPos {
   readonly wx: number;
   readonly wy: number;
 }
+
+/** Snap a world coordinate onto the integer 1/256-tile lattice. */
+export function snapWorld(n: number): number {
+  return Math.round(n);
+}
 /** TILE — integer tile indices; terrain, pathfinding, fog, placement. */
 export interface TilePos {
   readonly tx: number;
@@ -34,7 +39,7 @@ export interface Camera {
   readonly zoom: number;
 }
 
-export const world = (wx: number, wy: number): WorldPos => ({ wx, wy });
+export const world = (wx: number, wy: number): WorldPos => ({ wx: snapWorld(wx), wy: snapWorld(wy) });
 export const tile = (tx: number, ty: number): TilePos => ({ tx, ty });
 
 /** WORLD → TILE. Positions are non-negative; `>> TILE_SHIFT` = floor-divide by 256. */

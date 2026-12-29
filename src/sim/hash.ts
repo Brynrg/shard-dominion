@@ -9,7 +9,9 @@ const FNV_PRIME = 0x01000193;
 /** Fold a single 32-bit integer (4 bytes, little-endian) into a running hash. */
 export function fnv1aInt(h: number, value: number): number {
   let acc = h >>> 0;
-  let v = value | 0;
+  // Round first so a leftover fractional subunit cannot collapse under |0
+  // (1.9 and 1.1 would otherwise hash as the same integer).
+  let v = Math.round(value) | 0;
   for (let i = 0; i < 4; i++) {
     acc ^= v & 0xff;
     acc = Math.imul(acc, FNV_PRIME) >>> 0;

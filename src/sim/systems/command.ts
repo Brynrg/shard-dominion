@@ -136,8 +136,6 @@ export function makeCommandSystem(queue: { drain(): CommandIntent[] }, structure
   // Idle-harvester cycling cursor per seat (like the groups map, this closure
   // state is rebuilt identically by replaying the same command log).
   const idleCursor = new Map<string, number>();
-  // XP-7 Faction Strike: pending orbital splashes { at, ticksLeft } (deterministic).
-  const strikes: { wx: number; wy: number; ticksLeft: number; radius: number; damage: number }[] = [];
   const STRIKE_COST_CELLS = 5;
   const ORDER_QUEUE_CAP = 8; // shift-queued waypoints per unit (v0.51)
   const STRIKE_DELAY = 60;      // 3s of warning
@@ -178,6 +176,8 @@ export function makeCommandSystem(queue: { drain(): CommandIntent[] }, structure
       }
 
       // Resolve pending strikes (before new intents — deterministic order).
+      // Stored on SimState so a mid-countdown strike is part of the hash.
+      const strikes = state.pendingStrikes;
       for (let i = strikes.length - 1; i >= 0; i--) {
         const st = strikes[i]!;
         st.ticksLeft -= 1;
@@ -192,8 +192,11 @@ export function makeCommandSystem(queue: { drain(): CommandIntent[] }, structure
       }
 
       for (const intent of queue.drain()) {
-        // FG-7: which side is issuing this intent (multiplayer seats tag theirs).
-        const actor: 'player' | 'enemy' = intent.team ?? 'player';
+        // FG-7: seat is authoritative when present (even seats = player, odd = enemy).
+        // Single-player intents omit seat and may omit team (defaults to player).
+        const actor: 'player' | 'enemy' = typeof intent.seat === 'number' && Number.isInteger(intent.seat) && intent.seat >= 0
+          ? (intent.seat % 2 === 0 ? 'player' : 'enemy')
+          : (intent.team ?? 'player');
         const foe: 'player' | 'enemy' = actor === 'player' ? 'enemy' : 'player';
         switch (intent.type) {
           case 'select': {

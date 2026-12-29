@@ -6,6 +6,7 @@
 import './presentation.css';
 import { makeSettings } from './settings.js';
 import { showSettingsPanel } from './settingsPanel.js';
+import { parseSave } from './save.js';
 
 export interface CampaignProgress { version: number; completed: string[]; bonus?: Record<string, number>; heroKills?: number; reserve?: number }
 const PROGRESS_KEY = 'shardDominion.campaign';
@@ -309,7 +310,7 @@ export function showTitleMenu(onSelect: (missionId: string | { _challenge: strin
   const campaign = button('▶  CAMPAIGN', true);
   const skirmish = button('SKIRMISH');
   const challenges = button('⭐  CHALLENGES');
-  const multi = button('MULTIPLAYER');
+  const multi = button('MULTIPLAYER (EXPERIMENTAL)');
   // Remove THIS overlay before handing off (mission select stacks its own).
   campaign.onclick = () => { el.remove(); onSelect(campaignMissionId); };
   skirmish.onclick = () => { el.remove(); onSelect('skirmish'); };
@@ -340,8 +341,10 @@ export function showTitleMenu(onSelect: (missionId: string | { _challenge: strin
         for (const h of hist) {
           const b = button(h.label);
           b.onclick = () => {
-            localStorage.setItem('shardDominion.save', JSON.stringify(h.payload));
-            location.search = `?mission=${h.payload.missionId}&watch=1&faction=${h.payload.faction ?? 'concord'}&difficulty=${h.payload.difficulty ?? 'normal'}`;
+            const parsed = parseSave(JSON.stringify(h.payload));
+            if (!parsed) return;
+            localStorage.setItem('shardDominion.save', JSON.stringify(parsed));
+            location.search = `?mission=${parsed.missionId}&watch=1&faction=${parsed.faction ?? 'concord'}&difficulty=${parsed.difficulty ?? 'normal'}`;
           };
           rp.appendChild(b);
         }
@@ -355,9 +358,8 @@ export function showTitleMenu(onSelect: (missionId: string | { _challenge: strin
   } catch { /* no history */ }
   // CONTINUE (FG-6): resume the saved match by replaying its command log.
   try {
-    const raw = localStorage.getItem('shardDominion.save');
-    if (raw) {
-      const save = JSON.parse(raw) as { missionId: string; faction?: string; difficulty?: string };
+    const save = parseSave(localStorage.getItem('shardDominion.save'));
+    if (save) {
       const cont = button('⏵ CONTINUE SAVED MATCH');
       cont.onclick = () => {
         location.search = `?mission=${save.missionId}&continue=1&faction=${save.faction ?? 'concord'}&difficulty=${save.difficulty ?? 'normal'}`;
@@ -700,7 +702,7 @@ export function showMultiplayerSetup(o: MultiplayerOpts): void {
   panel.style.cssText = 'text-align:center;max-width:560px;';
   panel.innerHTML =
     '<div style="font-size:34px;font-weight:bold;color:#ffd34d;letter-spacing:2px;">MULTIPLAYER</div>' +
-    '<div style="color:#8fb7c9;margin:4px 0 18px;font-size:13px;">1v1 lockstep — both players enter the same room on the same relay</div>';
+    '<div style="color:#8fb7c9;margin:4px 0 18px;font-size:13px;">Experimental 1v1 lockstep — run a local relay (`node server/relay.mjs`). No public relay is deployed; https pages cannot open the default ws:// host.</div>';
 
   const field = (label: string, value: string): { row: HTMLDivElement; input: HTMLInputElement } => {
     const row = document.createElement('div');
