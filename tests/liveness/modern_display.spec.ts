@@ -179,7 +179,7 @@ test('art ships as WebP with baked alpha, and the PNG masters stay out of the bu
   expect(png.headers()['content-type'] ?? '').not.toContain('image/png');
   const corners = await page.evaluate(async () => {
     const results: Record<string, number> = {};
-    for (const sheet of ['buildings/barracks__player__idle', 'buildings/defense_turret__emberhand__idle', 'units/assault_tank__player__move']) {
+    for (const sheet of ['buildings/barracks__player__idle', 'buildings/defense_turret__enemy__idle', 'units/assault_tank__player__move']) {
       const img = new Image();
       img.src = `art/${sheet}.webp`;
       await img.decode();

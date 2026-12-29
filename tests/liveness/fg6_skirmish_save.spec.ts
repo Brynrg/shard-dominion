@@ -5,7 +5,7 @@ test.describe('FG-6 skirmish + save gate', () => {
   test('setup screen boots Badlands as the Emberhand on hard', async ({ page }) => {
     await page.goto('/');
     await page.getByRole('button', { name: 'SKIRMISH' }).click();
-    await expect(page.locator('.sd-overlay')).toContainText('choose your ground');
+    await expect(page.locator('.sd-overlay')).toContainText('Choose your ground');
     await page.getByRole('button', { name: 'Badlands' }).click();
     await page.getByRole('button', { name: 'The Emberhand' }).click();
     await page.getByRole('button', { name: 'Hard', exact: true }).click();
@@ -27,7 +27,7 @@ test.describe('FG-6 skirmish + save gate', () => {
     await expect(page.locator('.sd-overlay')).toContainText('First Light');
     await page.getByRole('button', { name: 'BACK' }).click();
     await page.getByRole('button', { name: 'SKIRMISH' }).click();
-    await expect(page.locator('.sd-overlay')).toContainText('choose your ground');
+    await expect(page.locator('.sd-overlay')).toContainText('Choose your ground');
     await expect(page.getByRole('button', { name: 'The Emberhand' })).toBeVisible();
   });
 
