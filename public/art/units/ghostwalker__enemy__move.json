@@ -1,0 +1,10 @@
+{
+  "facings": 1,
+  "frames": 1,
+  "fps": 0,
+  "rotateFrom": "north",
+  "inGameWidthPx": 35.02,
+  "pivotX": 72.0,
+  "pivotY": 72.0,
+  "image": "ghostwalker__enemy__move.png"
+}

@@ -1,0 +1,10 @@
+{
+  "facings": 1,
+  "frames": 1,
+  "fps": 0,
+  "rotateFrom": "north",
+  "inGameWidthPx": 25.48,
+  "pivotX": 56.0,
+  "pivotY": 56.0,
+  "image": "laser_trooper__shardborn__move.png"
+}

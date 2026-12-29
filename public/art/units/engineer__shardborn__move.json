@@ -1,0 +1,10 @@
+{
+  "facings": 1,
+  "frames": 1,
+  "fps": 0,
+  "rotateFrom": "north",
+  "inGameWidthPx": 22.33,
+  "pivotX": 56.0,
+  "pivotY": 56.0,
+  "image": "engineer__shardborn__move.png"
+}

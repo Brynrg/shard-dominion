@@ -1,0 +1,10 @@
+{
+  "facings": 1,
+  "frames": 1,
+  "fps": 0,
+  "rotateFrom": "north",
+  "inGameWidthPx": 52.01,
+  "pivotX": 78.5,
+  "pivotY": 116.3,
+  "image": "defense_turret__enemy__turret.png"
+}

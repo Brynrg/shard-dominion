@@ -2,8 +2,9 @@
   "facings": 1,
   "frames": 1,
   "fps": 0,
-  "chromaKey": "#ff00ff",
   "rotateFrom": "north",
-  "inGameWidthPx": 34,
+  "inGameWidthPx": 40.39,
+  "pivotX": 88.0,
+  "pivotY": 88.0,
   "image": "razor__enemy__move.png"
 }

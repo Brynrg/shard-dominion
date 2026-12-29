@@ -1,8 +1,10 @@
 {
   "facings": 1,
-  "frames": 4,
-  "fps": 6,
-  "chromaKey": "#ff00ff",
-  "inGameWidthPx": 52,
+  "frames": 2,
+  "fps": 0,
+  "glow": true,
+  "inGameWidthPx": 59.52,
+  "pivotX": 88.0,
+  "pivotY": 114.5,
   "image": "radar__player__idle.png"
 }

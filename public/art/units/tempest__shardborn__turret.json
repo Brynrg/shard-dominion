@@ -1,0 +1,10 @@
+{
+  "facings": 1,
+  "frames": 1,
+  "fps": 0,
+  "rotateFrom": "north",
+  "inGameWidthPx": 37.65,
+  "pivotX": 79.3,
+  "pivotY": 104.9,
+  "image": "tempest__shardborn__turret.png"
+}

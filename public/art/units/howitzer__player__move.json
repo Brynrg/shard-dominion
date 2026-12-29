@@ -1,9 +1,12 @@
 {
   "facings": 1,
-  "frames": 1,
-  "fps": 0,
-  "chromaKey": "#ff00ff",
+  "frames": 3,
+  "fps": 14,
   "rotateFrom": "north",
-  "inGameWidthPx": 54,
+  "inGameWidthPx": 53.03,
+  "pivotX": 88.0,
+  "pivotY": 88.0,
+  "mountX": 87.3,
+  "mountY": 116.8,
   "image": "howitzer__player__move.png"
 }

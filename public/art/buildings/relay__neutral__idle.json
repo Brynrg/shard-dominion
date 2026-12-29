@@ -2,7 +2,8 @@
   "facings": 1,
   "frames": 1,
   "fps": 0,
-  "chromaKey": "#ff00ff",
-  "inGameWidthPx": 56,
+  "inGameWidthPx": 66.41,
+  "pivotX": 88.0,
+  "pivotY": 124.4,
   "image": "relay__neutral__idle.png"
 }

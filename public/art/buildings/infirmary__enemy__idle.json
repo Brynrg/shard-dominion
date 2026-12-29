@@ -1,8 +1,10 @@
 {
   "facings": 1,
-  "frames": 4,
-  "fps": 6,
-  "chromaKey": "#ff00ff",
-  "inGameWidthPx": 52,
+  "frames": 2,
+  "fps": 0,
+  "glow": true,
+  "inGameWidthPx": 48.8,
+  "pivotX": 88.0,
+  "pivotY": 96.3,
   "image": "infirmary__enemy__idle.png"
 }

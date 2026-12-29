@@ -1,8 +1,10 @@
 {
   "facings": 1,
-  "frames": 4,
-  "fps": 6,
-  "chromaKey": "#ff00ff",
-  "inGameWidthPx": 46,
+  "frames": 2,
+  "fps": 0,
+  "glow": true,
+  "inGameWidthPx": 48.77,
+  "pivotX": 88.0,
+  "pivotY": 95.4,
   "image": "bunker__enemy__idle.png"
 }

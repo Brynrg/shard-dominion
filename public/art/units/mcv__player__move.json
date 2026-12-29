@@ -1,9 +1,10 @@
 {
   "facings": 1,
-  "frames": 1,
-  "fps": 0,
-  "chromaKey": "#ff00ff",
+  "frames": 3,
+  "fps": 14,
   "rotateFrom": "north",
-  "inGameWidthPx": 50,
+  "inGameWidthPx": 63.73,
+  "pivotX": 88.0,
+  "pivotY": 88.0,
   "image": "mcv__player__move.png"
 }

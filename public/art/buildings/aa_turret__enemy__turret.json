@@ -1,0 +1,10 @@
+{
+  "facings": 1,
+  "frames": 1,
+  "fps": 0,
+  "rotateFrom": "north",
+  "inGameWidthPx": 44.39,
+  "pivotX": 78.5,
+  "pivotY": 92.1,
+  "image": "aa_turret__enemy__turret.png"
+}

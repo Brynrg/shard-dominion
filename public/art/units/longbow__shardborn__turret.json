@@ -1,0 +1,10 @@
+{
+  "facings": 1,
+  "frames": 1,
+  "fps": 0,
+  "rotateFrom": "north",
+  "inGameWidthPx": 49.05,
+  "pivotX": 80.5,
+  "pivotY": 121.7,
+  "image": "longbow__shardborn__turret.png"
+}

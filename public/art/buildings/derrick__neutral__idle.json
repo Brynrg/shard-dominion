@@ -2,7 +2,8 @@
   "facings": 1,
   "frames": 1,
   "fps": 0,
-  "chromaKey": "#ff00ff",
-  "inGameWidthPx": 56,
+  "inGameWidthPx": 68.04,
+  "pivotX": 88.0,
+  "pivotY": 124.5,
   "image": "derrick__neutral__idle.png"
 }

@@ -1,0 +1,12 @@
+{
+  "facings": 1,
+  "frames": 3,
+  "fps": 14,
+  "rotateFrom": "north",
+  "inGameWidthPx": 53.01,
+  "pivotX": 88.0,
+  "pivotY": 88.0,
+  "mountX": 87.2,
+  "mountY": 139.9,
+  "image": "longbow__shardborn__move.png"
+}

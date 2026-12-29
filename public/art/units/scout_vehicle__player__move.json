@@ -1,9 +1,12 @@
 {
   "facings": 1,
-  "frames": 1,
-  "fps": 0,
-  "chromaKey": "#ff00ff",
+  "frames": 3,
+  "fps": 14,
   "rotateFrom": "north",
-  "inGameWidthPx": 42,
+  "inGameWidthPx": 44.6,
+  "pivotX": 88.0,
+  "pivotY": 88.0,
+  "mountX": 87.4,
+  "mountY": 105.0,
   "image": "scout_vehicle__player__move.png"
 }

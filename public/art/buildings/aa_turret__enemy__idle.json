@@ -1,8 +1,11 @@
 {
   "facings": 1,
-  "frames": 4,
-  "fps": 6,
-  "chromaKey": "#ff00ff",
-  "inGameWidthPx": 44,
+  "frames": 1,
+  "fps": 0,
+  "inGameWidthPx": 42.48,
+  "pivotX": 88.0,
+  "pivotY": 88.0,
+  "mountX": 86.9,
+  "mountY": 70.8,
   "image": "aa_turret__enemy__idle.png"
 }

@@ -1,0 +1,10 @@
+{
+  "facings": 1,
+  "frames": 1,
+  "fps": 0,
+  "rotateFrom": "north",
+  "inGameWidthPx": 56.96,
+  "pivotX": 79.8,
+  "pivotY": 122.7,
+  "image": "howitzer__enemy__turret.png"
+}

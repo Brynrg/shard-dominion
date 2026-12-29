@@ -1,0 +1,22 @@
+{
+  "facings": 1,
+  "frames": 1,
+  "fps": 0,
+  "rotateFrom": "north",
+  "inGameWidthPx": 61.53,
+  "pivotX": 88.0,
+  "pivotY": 88.0,
+  "rotors": [
+    [
+      27.4,
+      102.8,
+      12.0
+    ],
+    [
+      147.1,
+      102.8,
+      12.0
+    ]
+  ],
+  "image": "gunship__shardborn__move.png"
+}
