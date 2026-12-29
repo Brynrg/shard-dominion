@@ -48,6 +48,7 @@ import { loadMission } from './loaders/missions.js';
 import { loadChallenges, loadChallengeProgress, completeChallenge, type Challenge } from './loaders/challenges.js';
 import { showTitleMenu, showEndScreen, showPauseMenu, showMissionSelect, showSkirmishSetup, showMultiplayerSetup, showDevMenu, showDeployment, showChoice, showCredits, showChallengeSelect, markCompleted, addBonus, takeBonus, loadProgress, recordCampaignCarry } from './view/menu.js';
 import { makeAudioEngine } from './view/audio.js';
+import { loadFonts } from './view/theme.js';
 import { makeStage, toggleFullscreen } from './view/stage.js';
 import { makeSettings } from './view/settings.js';
 import { showSettingsPanel } from './view/settingsPanel.js';
@@ -1345,6 +1346,7 @@ function startMultiplayer(params: URLSearchParams): void {
 }
 
 if (typeof window !== 'undefined') {
+  loadFonts();
   window.addEventListener('load', () => {
     const params = new URLSearchParams(location.search);
     const missionId = params.get('mission');
