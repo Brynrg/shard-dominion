@@ -1,0 +1,10 @@
+{
+  "facings": 1,
+  "frames": 1,
+  "fps": 0,
+  "rotateFrom": "north",
+  "inGameWidthPx": 63.2,
+  "pivotX": 79.8,
+  "pivotY": 88.4,
+  "image": "super_heavy_tank__enemy__turret.png"
+}

@@ -1,0 +1,10 @@
+{
+  "facings": 1,
+  "frames": 1,
+  "fps": 0,
+  "rotateFrom": "north",
+  "inGameWidthPx": 29.0,
+  "pivotX": 79.7,
+  "pivotY": 106.3,
+  "image": "vehicle__player__turret.png"
+}

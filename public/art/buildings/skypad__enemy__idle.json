@@ -1,8 +1,10 @@
 {
   "facings": 1,
-  "frames": 4,
-  "fps": 6,
-  "chromaKey": "#ff00ff",
-  "inGameWidthPx": 56,
+  "frames": 2,
+  "fps": 0,
+  "glow": true,
+  "inGameWidthPx": 61.38,
+  "pivotX": 88.0,
+  "pivotY": 104.6,
   "image": "skypad__enemy__idle.png"
 }

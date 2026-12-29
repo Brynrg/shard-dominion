@@ -2,7 +2,8 @@
   "facings": 1,
   "frames": 1,
   "fps": 0,
-  "chromaKey": "#ff00ff",
-  "inGameWidthPx": 52,
+  "inGameWidthPx": 61.59,
+  "pivotX": 88.0,
+  "pivotY": 94.4,
   "image": "wreck__neutral__idle.png"
 }

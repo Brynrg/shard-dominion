@@ -2,8 +2,31 @@
   "facings": 1,
   "frames": 1,
   "fps": 0,
-  "chromaKey": "#ff00ff",
   "rotateFrom": "north",
-  "inGameWidthPx": 40,
+  "inGameWidthPx": 36.09,
+  "pivotX": 88.0,
+  "pivotY": 88.0,
+  "rotors": [
+    [
+      33.0,
+      62.7,
+      16.4
+    ],
+    [
+      141.8,
+      62.7,
+      16.4
+    ],
+    [
+      33.0,
+      150.0,
+      16.4
+    ],
+    [
+      141.8,
+      150.0,
+      16.4
+    ]
+  ],
   "image": "defense_drone__player__move.png"
 }

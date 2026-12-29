@@ -1,0 +1,12 @@
+{
+  "facings": 1,
+  "frames": 3,
+  "fps": 14,
+  "rotateFrom": "north",
+  "inGameWidthPx": 53.03,
+  "pivotX": 88.0,
+  "pivotY": 88.0,
+  "mountX": 87.3,
+  "mountY": 116.8,
+  "image": "howitzer__shardborn__move.png"
+}

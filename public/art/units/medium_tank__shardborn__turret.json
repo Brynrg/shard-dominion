@@ -1,0 +1,10 @@
+{
+  "facings": 1,
+  "frames": 1,
+  "fps": 0,
+  "rotateFrom": "north",
+  "inGameWidthPx": 41.43,
+  "pivotX": 79.7,
+  "pivotY": 99.2,
+  "image": "medium_tank__shardborn__turret.png"
+}

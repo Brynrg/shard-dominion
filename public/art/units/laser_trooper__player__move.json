@@ -2,8 +2,9 @@
   "facings": 1,
   "frames": 1,
   "fps": 0,
-  "chromaKey": "#ff00ff",
   "rotateFrom": "north",
-  "inGameWidthPx": 30,
+  "inGameWidthPx": 25.48,
+  "pivotX": 56.0,
+  "pivotY": 56.0,
   "image": "laser_trooper__player__move.png"
 }

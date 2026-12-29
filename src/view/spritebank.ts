@@ -6,6 +6,7 @@
 // is generated procedurally here; no external art assets. View-only (DOM allowed).
 import type { WeaponsFile } from '../loaders/schemas.js';
 import { clipFrame, unitMotion } from './motion.js';
+import { mulberry32 } from './facet.js';
 
 export interface TeamStyle { hull: string; hullDark: string; accent: string; stripe: string; }
 
@@ -222,13 +223,42 @@ export interface SpriteMeta {
   /** Present ⇒ this is a SINGLE top-down sprite (not a facing atlas); the engine
    *  rotates it to the unit heading. Value = the direction the art faces. */
   rotateFrom?: 'north' | 'east';
+  /** Where a separate `turret` sheet sits on this one, in frame px. */
+  mountX?: number; mountY?: number;
+  /** Lift fans to spin, as [x, y, radius] in frame px. */
+  rotors?: [number, number, number][];
+  /** The last frame is lamplight only, drawn additively over the first. */
+  glow?: boolean;
 }
 interface ResolvedMeta {
   frameWidth: number; frameHeight: number; facings: number; frames: number;
   facing0: 'north' | 'east'; facingOrder: 'cw' | 'ccw'; fps: number;
   pivotX: number; pivotY: number; inGameWidthPx: number; rotateFrom?: 'north' | 'east';
+  mountX?: number; mountY?: number; rotors?: [number, number, number][]; glow: boolean;
 }
-interface RealSprite { img: CanvasImageSource; meta: ResolvedMeta }
+interface RealSprite {
+  img: CanvasImageSource; meta: ResolvedMeta;
+  /** The sheet at half size: what gets drawn when the sprite is small on screen. */
+  half: CanvasImageSource | null;
+  /** Frame 0 as a soft black silhouette, for cast shadows. */
+  shadow: CanvasImageSource;
+  /** Lazily baked looks of the same sheet, keyed by variant name. */
+  variants: Map<string, { img: HTMLCanvasElement; half: HTMLCanvasElement | null }>;
+}
+
+export interface BuildingLook {
+  /** 0 intact, 1 battered, 2 about to fall. */
+  damage: 0 | 1 | 2;
+  /** Lamps on (powered and finished). */
+  lit: boolean;
+  /** Where a turret head points, radians. */
+  aim: number;
+  /** Backward kick of a turret head, game px. */
+  recoil: number;
+  /** How much of the structure is up, 0..1. */
+  built: number;
+}
+const INTACT: BuildingLook = { damage: 0, lit: true, aim: -Math.PI / 2, recoil: 0, built: 1 };
 
 // Fallback classification for sheets installed without a `units/`|`buildings/` path
 // prefix (tests, direct installs). Kept in sync with data/units.json ids.
@@ -271,6 +301,7 @@ function withDefaults(m: SpriteMeta, imgW: number, imgH: number): ResolvedMeta {
     pivotX: m.pivotX ?? fw / 2, pivotY: m.pivotY ?? fh / 2,
     inGameWidthPx: m.inGameWidthPx ?? 44,
     rotateFrom: m.rotateFrom,
+    mountX: m.mountX, mountY: m.mountY, rotors: m.rotors, glow: m.glow ?? false,
   };
 }
 
@@ -333,24 +364,55 @@ export interface SpriteBank {
   /** Successfully decoded and installed sheets, excluding procedural fallbacks. */
   loadedSheetCount(): number;
   /** `frame` is a 60 Hz-equivalent animation tick from elapsed VIEW wall-clock
-   *  (not a raw rAF count), so strips play at the same perceived rate at 30/60/120 Hz. */
-  drawUnit(ctx: CanvasRenderingContext2D, kind: string, team: string, weaponType: string | undefined, angle: number, sx: number, sy: number, frame: number, scale: number, anim?: UnitAnim): void;
-  drawBuildingBody(ctx: CanvasRenderingContext2D, kind: string, team: string, sx: number, sy: number, frame: number, scale: number): void;
-  /** XP-3 faction skins: map team key → faction id so delivered faction re-renders
-   *  (e.g. `infantry__emberhand__move`) are preferred over the team paint. */
+   *  (not a raw rAF count), so strips play at the same perceived rate at 30/60/120 Hz.
+   *  `aim` points the turret (defaults to the hull heading); `lift` raises the sprite
+   *  above its own shadow. */
+  drawUnit(ctx: CanvasRenderingContext2D, kind: string, team: string, weaponType: string | undefined, angle: number, sx: number, sy: number, frame: number, scale: number, anim?: UnitAnim, aim?: number, lift?: number): void;
+  drawBuildingBody(ctx: CanvasRenderingContext2D, kind: string, team: string, sx: number, sy: number, frame: number, scale: number, look?: BuildingLook): void;
+  /** A structure as a tinted projection: where it would stand, before it exists. */
+  drawHologram(ctx: CanvasRenderingContext2D, kind: string, team: string, sx: number, sy: number, scale: number, tint: 'valid' | 'invalid' | 'plan'): void;
+  /** The burnt-out remains of a unit, drawn where it died. */
+  drawHulk(ctx: CanvasRenderingContext2D, kind: string, team: string, angle: number, sx: number, sy: number, scale: number): void;
+  /** The span between two adjacent wall posts. (sx, sy) is the left or upper post. */
+  drawWallLink(ctx: CanvasRenderingContext2D, team: string, sx: number, sy: number, scale: number, vertical: boolean): void;
+  /** Any kind, fitted into a square: sidebar cameos and selection portraits. */
+  drawIcon(ctx: CanvasRenderingContext2D, kind: string, team: string, building: boolean, cx: number, cy: number, size: number): void;
+  /** True when this kind aims independently of its body. */
+  hasTurret(kind: string, team: string): boolean;
+  /** Game px from the sprite centre to the end of the barrel. */
+  muzzleReach(kind: string, team: string): number;
+  /** Device px per logical px, for choosing between full and half-size sheets. */
+  setPixelRatio(ratio: number): void;
+  /** Which paint each team wears (see paintsFor): sheets in that paint come first. */
   setFactionIds(map: Record<string, string>): void;
   /** Stream the delivered sheets in, `wanted` ones first (async, best-effort). */
   loadManifest(baseUrl?: string, wanted?: (sheet: string) => boolean): Promise<void>;
   /** Install a decoded sheet directly (used by loadManifest + tests). */
   installSheet(basename: string, img: CanvasImageSource, meta: SpriteMeta): void;
-  /** Load the seamless terrain tileset (best-effort; missing tiles stay procedural). */
-  loadTerrain(baseUrl?: string): Promise<void>;
-  /** The real tile for a sim terrain type (variant/density aware), or null → procedural. */
-  getTerrainTile(type: string, variant: number, density: number): CanvasImageSource | null;
-  /** Named overlay tiles (scorched, crystal_lattice, …) for view-only stamps. */
-  getNamedTerrainTile(name: string): CanvasImageSource | null;
   readonly U: number;
   readonly BLDG: number;
+}
+
+/** The three paints the roster ships in, and which one each side wears. A side keeps
+ *  its faction's colour; the opponent gives way only when both would match. */
+export type Paint = 'player' | 'enemy' | 'shardborn';
+const FACTION_PAINT: Record<string, Paint> = { concord: 'player', emberhand: 'enemy', shardborn: 'shardborn' };
+export function paintsFor(ownFaction: string | undefined, foeFaction: string | undefined): { own: Paint; foe: Paint } {
+  const own = FACTION_PAINT[ownFaction ?? 'concord'] ?? 'player';
+  const wanted = FACTION_PAINT[foeFaction ?? 'emberhand'] ?? 'enemy';
+  return { own, foe: wanted !== own ? wanted : own === 'enemy' ? 'player' : 'enemy' };
+}
+
+export const ON_FOOT = new Set(['infantry', 'rocket_trooper', 'engineer', 'commando', 'laser_trooper', 'warden', 'vane', 'ghostwalker', 'razor']);
+
+/** A canvas-to-canvas resample at the browser's best quality. */
+function resized(src: CanvasImageSource, w: number, h: number): HTMLCanvasElement {
+  const cv = document.createElement('canvas');
+  cv.width = Math.max(1, Math.round(w)); cv.height = Math.max(1, Math.round(h));
+  const c = cv.getContext('2d') as CanvasRenderingContext2D;
+  c.imageSmoothingQuality = 'high';
+  c.drawImage(src, 0, 0, cv.width, cv.height);
+  return cv;
 }
 
 export function makeSpriteBank(teams: Record<string, TeamStyle>, neutral: TeamStyle, weapons: WeaponsFile): SpriteBank {
@@ -368,41 +430,141 @@ export function makeSpriteBank(teams: Record<string, TeamStyle>, neutral: TeamSt
   const bldgFrame = new Map<string, HTMLCanvasElement>();      // key `${kind}|${team}`
   const realUnit = new Map<string, RealSprite>();             // delivered unit sheets, key `${assetId}|${team}|${state}`
   const realBldg = new Map<string, RealSprite>();             // delivered building sheets, same key shape
-  let factionIds: Record<string, string> = {};                // team key → faction id (XP-3 skins)
-  const terrainTiles = new Map<string, CanvasImageSource>(); // delivered seamless ground tiles, key = tile name
+  let factionIds: Record<string, string> = {};                // team key → preferred paint
+  // Sheet lookups run for every sprite on every frame, so the answer is remembered.
+  const found = new Map<string, { rs: RealSprite; state: string } | null>();
+  let pixelRatio = 1;
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
-  // Draw one frame of a delivered sheet centred on its pivot at (sx,sy).
-  function drawReal(ctx: CanvasRenderingContext2D, rs: RealSprite, angle: number, sx: number, sy: number, frame: number, scale: number, once = false): void {
+  // Draw one frame of a sheet centred on its pivot at (sx,sy).
+  function drawReal(ctx: CanvasRenderingContext2D, rs: RealSprite, angle: number, sx: number, sy: number, col: number, scale: number, variant?: string): void {
     const m = rs.meta;
-    // `frame` is a 60 Hz-equivalent tick (elapsedMs * 60 / 1000), so this is
-    // refresh-rate independent: the same fps strip advances in wall-clock time.
-    const col = clipFrame(frame / 60, m.fps, m.frames, once);
     const dw = m.inGameWidthPx * scale;
     const dh = dw * (m.frameHeight / m.frameWidth);
-
-    // Single top-down sprite: rotate the whole image to the heading (image models
-    // give us one clean sprite, not a precise 16-facing atlas).
-    if (m.rotateFrom) {
-      const refAngle = m.rotateFrom === 'north' ? -Math.PI / 2 : 0; // art's forward, in engine angle
-      ctx.save();
-      ctx.translate(sx, sy);
-      ctx.rotate(angle - refAngle);
-      ctx.drawImage(
-        rs.img, col * m.frameWidth, 0, m.frameWidth, m.frameHeight,
-        -(m.pivotX / m.frameWidth) * dw, -(m.pivotY / m.frameHeight) * dh, dw, dh,
-      );
-      ctx.restore();
+    const look = variant ? variantOf(rs, variant) : rs;
+    const small = look.half !== null && dw * pixelRatio < m.frameWidth * 0.62;
+    const img = small ? look.half! : look.img;
+    const k = small ? 0.5 : 1;
+    const row = m.rotateFrom ? 0 : facingToRow(angle, m.facings, m.facing0, m.facingOrder);
+    const ox = (m.pivotX / m.frameWidth) * dw, oy = (m.pivotY / m.frameHeight) * dh;
+    if (!m.rotateFrom) {
+      ctx.drawImage(img, col * m.frameWidth * k, row * m.frameHeight * k, m.frameWidth * k, m.frameHeight * k, sx - ox, sy - oy, dw, dh);
       return;
     }
+    const turn = angle - (m.rotateFrom === 'north' ? -Math.PI / 2 : 0);
+    ctx.translate(sx, sy);
+    ctx.rotate(turn);
+    ctx.drawImage(img, col * m.frameWidth * k, 0, m.frameWidth * k, m.frameHeight * k, -ox, -oy, dw, dh);
+    ctx.rotate(-turn);
+    ctx.translate(-sx, -sy);
+  }
 
-    // Facing atlas (rows = facings) or static (facings=1, buildings).
-    const row = facingToRow(angle, m.facings, m.facing0, m.facingOrder);
-    ctx.drawImage(
-      rs.img,
-      col * m.frameWidth, row * m.frameHeight, m.frameWidth, m.frameHeight,
-      sx - (m.pivotX / m.frameWidth) * dw, sy - (m.pivotY / m.frameHeight) * dh, dw, dh,
-    );
+  function drawShadow(ctx: CanvasRenderingContext2D, rs: RealSprite, angle: number, sx: number, sy: number, scale: number): void {
+    const m = rs.meta;
+    const dw = m.inGameWidthPx * scale, dh = dw * (m.frameHeight / m.frameWidth);
+    const turn = angle - (m.rotateFrom === 'east' ? 0 : -Math.PI / 2);
+    ctx.translate(sx, sy);
+    ctx.rotate(turn);
+    ctx.drawImage(rs.shadow, -(m.pivotX / m.frameWidth) * dw, -(m.pivotY / m.frameHeight) * dh, dw, dh);
+    ctx.rotate(-turn);
+    ctx.translate(-sx, -sy);
+  }
+
+  function silhouette(img: CanvasImageSource, m: ResolvedMeta): HTMLCanvasElement {
+    const side = 40;
+    const cv = document.createElement('canvas');
+    cv.width = side; cv.height = Math.max(1, Math.round(side * m.frameHeight / m.frameWidth));
+    const c = cv.getContext('2d') as CanvasRenderingContext2D;
+    c.imageSmoothingQuality = 'high';
+    c.drawImage(img, 0, 0, m.frameWidth, m.frameHeight, 0, 0, cv.width, cv.height);
+    c.globalCompositeOperation = 'source-in';
+    c.fillStyle = 'rgba(4,3,10,0.46)';
+    c.fillRect(0, 0, cv.width, cv.height);
+    return cv;
+  }
+
+  // Alternate looks are painted over the sheet once, on first use, then cached.
+  function variantOf(rs: RealSprite, name: string): { img: HTMLCanvasElement; half: HTMLCanvasElement | null } {
+    const cached = rs.variants.get(name);
+    if (cached) return cached;
+    const m = rs.meta;
+    const { w, h } = srcSize(rs.img);
+    const cv = document.createElement('canvas');
+    cv.width = w; cv.height = h;
+    const c = cv.getContext('2d') as CanvasRenderingContext2D;
+    c.drawImage(rs.img, 0, 0);
+    const painted = m.glow ? m.frames - 1 : m.frames;
+    c.globalCompositeOperation = 'source-atop';
+    for (let f = 0; f < painted; f++) {
+      c.save();
+      c.beginPath(); c.rect(f * m.frameWidth, 0, m.frameWidth, m.frameHeight); c.clip();
+      c.translate(f * m.frameWidth, 0);
+      if (name === 'hulk') char(c, m.frameWidth, m.frameHeight, 1);
+      else if (name === 'damage1') char(c, m.frameWidth, m.frameHeight, 0.42);
+      else if (name === 'damage2') char(c, m.frameWidth, m.frameHeight, 0.8);
+      else {
+        c.fillStyle = name === 'invalid' ? 'rgba(255,74,58,0.74)' : name === 'valid' ? 'rgba(92,255,176,0.68)' : 'rgba(84,204,255,0.78)';
+        c.fillRect(0, 0, m.frameWidth, m.frameHeight);
+        c.fillStyle = 'rgba(255,255,255,0.2)';
+        for (let y = 0; y < m.frameHeight; y += 7) c.fillRect(0, y, m.frameWidth, 2);
+      }
+      c.restore();
+    }
+    const made = { img: cv, half: rs.half ? resized(cv, w / 2, h / 2) : null };
+    rs.variants.set(name, made);
+    return made;
+  }
+
+  // Soot, torn plates and, past half way, embers showing through. The same marks on
+  // every frame, or a pulsing strip would make the damage crawl.
+  function char(c: CanvasRenderingContext2D, w: number, h: number, amount: number): void {
+    const rnd = mulberry32(977);
+    c.fillStyle = `rgba(14,11,16,${(amount * 0.5).toFixed(3)})`;
+    c.fillRect(0, 0, w, h);
+    const blots = Math.round(5 + amount * 9);
+    for (let i = 0; i < blots; i++) {
+      const x = w * (0.15 + rnd() * 0.7), y = h * (0.15 + rnd() * 0.7), r = w * (0.06 + rnd() * 0.13) * (0.6 + amount);
+      const g = c.createRadialGradient(x, y, 0, x, y, r);
+      g.addColorStop(0, 'rgba(8,6,9,0.88)'); g.addColorStop(0.5, 'rgba(10,8,12,0.55)'); g.addColorStop(1, 'rgba(10,8,12,0)');
+      c.fillStyle = g;
+      c.fillRect(x - r, y - r, r * 2, r * 2);
+      if (amount > 0.6 && amount < 1 && i % 3 === 0) {
+        const hot = c.createRadialGradient(x, y, 0, x, y, r * 0.42);
+        hot.addColorStop(0, 'rgba(255,170,70,0.95)'); hot.addColorStop(0.5, 'rgba(230,80,24,0.6)'); hot.addColorStop(1, 'rgba(160,30,10,0)');
+        c.fillStyle = hot;
+        c.fillRect(x - r, y - r, r * 2, r * 2);
+      }
+    }
+    c.lineWidth = Math.max(1, w * 0.008);
+    for (let i = 0; i < 3 + amount * 6; i++) {
+      let x = w * (0.2 + rnd() * 0.6), y = h * (0.2 + rnd() * 0.6);
+      c.strokeStyle = 'rgba(5,4,7,0.8)';
+      c.beginPath(); c.moveTo(x, y);
+      for (let k = 0; k < 4; k++) { x += (rnd() - 0.5) * w * 0.15; y += (rnd() - 0.5) * h * 0.15; c.lineTo(x, y); }
+      c.stroke();
+    }
+  }
+
+  // A fan at speed: a smoked disc with two bright blade streaks, spun when drawn.
+  let fanSprite: HTMLCanvasElement | null = null;
+  function fan(): HTMLCanvasElement {
+    if (fanSprite) return fanSprite;
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = 48;
+    const c = cv.getContext('2d') as CanvasRenderingContext2D;
+    c.translate(24, 24);
+    c.fillStyle = 'rgba(12,14,20,0.62)';
+    c.beginPath(); c.arc(0, 0, 21, 0, Math.PI * 2); c.fill();
+    for (let i = 0; i < 3; i++) {
+      c.rotate((Math.PI * 2) / 3);
+      const g = c.createLinearGradient(0, -7, 0, 7);
+      g.addColorStop(0, 'rgba(190,205,225,0)'); g.addColorStop(0.5, 'rgba(200,214,232,0.5)'); g.addColorStop(1, 'rgba(190,205,225,0)');
+      c.fillStyle = g;
+      c.beginPath(); c.moveTo(0, 0); c.arc(0, 0, 20, -0.36, 0.36); c.closePath(); c.fill();
+    }
+    c.fillStyle = '#2b3038'; c.beginPath(); c.arc(0, 0, 4, 0, Math.PI * 2); c.fill();
+    fanSprite = cv;
+    return cv;
   }
 
   for (const team of teamKeys) {
@@ -435,57 +597,86 @@ export function makeSpriteBank(teams: Record<string, TeamStyle>, neutral: TeamSt
     if (!assetId || !team) return;
     // move/idle art is the base state; walk/drive/fire are §0.6 animation strips.
     const state = !stateRaw || stateRaw === 'move' || stateRaw === 'idle' ? 'base' : stateRaw;
-    if (state !== 'base' && state !== 'walk' && state !== 'drive' && state !== 'fire') return;
+    if (state !== 'base' && state !== 'walk' && state !== 'drive' && state !== 'fire' && state !== 'turret' && state !== 'link') return;
     // Knock out the chroma-key background (image-gen output has no real alpha), then
     // resolve layout defaults against the actual image size.
     const src = meta.chromaKey ? chromaKeyOut(img, meta.chromaKey) : img;
     const { w, h } = srcSize(src);
-    const rs: RealSprite = { img: src, meta: withDefaults(meta, w, h) };
+    const resolved = withDefaults(meta, w, h);
+    const rs: RealSprite = {
+      img: src, meta: resolved, variants: new Map(),
+      half: resolved.frameWidth >= 64 ? resized(src, w / 2, h / 2) : null,
+      shadow: silhouette(src, resolved),
+    };
     // The manifest path (`units/…`|`buildings/…`) is authoritative; bare basenames
     // (tests, direct installs) fall back to the known unit-id list.
     const dir = basename.includes('/') ? basename.split('/')[0] : null;
     const isUnit = dir ? dir === 'units' : UNIT_IDS.has(assetId);
     (isUnit ? realUnit : realBldg).set(`${assetId}|${team}|${state}`, rs);
+    found.clear();
   }
 
-  // The delivered sheet for (kind, team) honouring faction skins + anim strips.
+  // The sheet for (kind, team) honouring paint + anim strips. Characters that exist in
+  // one paint only (a hero fighting for the other side) still beat a generic box.
+  const PAINT_FALLBACK: readonly Paint[] = ['player', 'enemy', 'shardborn'];
   function findReal(map: Map<string, RealSprite>, kind: string, team: string, anim: UnitAnim): { rs: RealSprite; state: string } | null {
+    const key = `${map === realUnit ? 'u' : 'b'}|${kind}|${team}|${anim}`;
+    const known = found.get(key);
+    if (known !== undefined) return known;
+    let hit: { rs: RealSprite; state: string } | null = null;
     for (const c of sheetCandidates(team, anim, factionIds[team])) {
       const rs = map.get(`${kind}|${c.team}|${c.state}`);
-      if (rs) return { rs, state: c.state };
+      if (rs) { hit = { rs, state: c.state }; break; }
     }
-    return null;
+    if (!hit) {
+      for (const paint of PAINT_FALLBACK) {
+        const rs = map.get(`${kind}|${paint}|base`);
+        if (rs) { hit = { rs, state: 'base' }; break; }
+      }
+    }
+    found.set(key, hit);
+    return hit;
+  }
+  /** A companion sheet (turret, wall span) in the same paint order. */
+  function findPart(map: Map<string, RealSprite>, kind: string, team: string, state: 'turret' | 'link'): RealSprite | null {
+    const key = `${map === realUnit ? 'u' : 'b'}|${kind}|${team}|${state}`;
+    const known = found.get(key);
+    if (known !== undefined) return known?.rs ?? null;
+    let rs: RealSprite | undefined;
+    for (const t of [factionIds[team] ?? team, team, 'neutral', ...PAINT_FALLBACK]) {
+      rs = map.get(`${kind}|${t}|${state}`);
+      if (rs) break;
+    }
+    found.set(key, rs ? { rs, state } : null);
+    return rs ?? null;
+  }
+
+  /** Sprite-local offset of a mount point from the pivot, in game px at scale 1. */
+  function mountOffset(m: ResolvedMeta): { x: number; y: number } {
+    const k = m.inGameWidthPx / m.frameWidth;
+    return { x: ((m.mountX ?? m.pivotX) - m.pivotX) * k, y: ((m.mountY ?? m.pivotY) - m.pivotY) * k };
+  }
+
+  function drawTurret(ctx: CanvasRenderingContext2D, body: RealSprite, gun: RealSprite, angle: number, aim: number, sx: number, sy: number, scale: number, recoil: number, variant?: string): void {
+    const off = mountOffset(body.meta);
+    let mx = off.x, my = off.y;
+    if (body.meta.rotateFrom) {
+      const turn = angle + Math.PI / 2;
+      const c = Math.cos(turn), s = Math.sin(turn);
+      mx = off.x * c - off.y * s;
+      my = off.x * s + off.y * c;
+    }
+    const gx = sx + (mx - Math.cos(aim) * recoil) * scale, gy = sy + (my - Math.sin(aim) * recoil) * scale;
+    drawShadow(ctx, gun, aim, gx + 1.6 * scale, gy + 2.2 * scale, scale);
+    drawReal(ctx, gun, aim, gx, gy, 0, scale, variant);
   }
 
   return {
     U, BLDG,
     loadedSheetCount: () => realUnit.size + realBldg.size,
     installSheet,
-    setFactionIds(map) { factionIds = map; },
-    async loadTerrain(baseUrl = 'art') {
-      const names = ['sand', 'sand_2', 'deep_sand', 'dune', 'rock', 'impassable', 'shard_full', 'shard_mid', 'shard_low',
-        'scorched', 'scorched_2', 'crystal_lattice', 'crystal_lattice_2'];
-      await Promise.all(names.map(async (n) => {
-        try { terrainTiles.set(n, await loadImage(`${baseUrl}/terrain/terrain__${n}.webp`)); } catch { /* stays procedural */ }
-      }));
-    },
-    getTerrainTile(type, variant, density) {
-      switch (type) {
-        case 'SAND': return terrainTiles.get(variant % 2 ? 'sand_2' : 'sand') ?? terrainTiles.get('sand') ?? null;
-        case 'DEEP_SAND': return terrainTiles.get('deep_sand') ?? null;
-        case 'DUNE': return terrainTiles.get('dune') ?? null;
-        case 'ROCK': return terrainTiles.get('rock') ?? null;
-        case 'IMPASSABLE': return terrainTiles.get('impassable') ?? null;
-        case 'SHARD': {
-          const n = density >= 500 ? 'shard_full' : density >= 200 ? 'shard_mid' : 'shard_low';
-          return terrainTiles.get(n) ?? terrainTiles.get('shard_full') ?? null;
-        }
-        default: return null;
-      }
-    },
-    getNamedTerrainTile(name) {
-      return terrainTiles.get(name) ?? null;
-    },
+    setPixelRatio(ratio) { pixelRatio = ratio; },
+    setFactionIds(map) { factionIds = map; found.clear(); },
     async loadManifest(baseUrl = 'art', wanted) {
       let sheets: string[];
       let metas: Record<string, SpriteMeta>;
@@ -514,54 +705,172 @@ export function makeSpriteBank(teams: Record<string, TeamStyle>, neutral: TeamSt
       await pump(first, 8);
       await pump(later, 4); // background: never competes with the sheets on screen
     },
-    drawUnit(ctx, kind, team, _weaponType, angle, sx, sy, frame, scale, anim = 'idle') {
+    drawUnit(ctx, kind, team, _weaponType, angle, sx, sy, frame, scale, anim = 'idle', aim = angle, lift = 0) {
       const u = U * scale;
-      // contact shadow (world-down; shared by real + procedural so units feel grounded)
-      ctx.fillStyle = 'rgba(0,0,0,0.16)';
-      ctx.beginPath(); ctx.ellipse(sx + 3 * scale, sy + u * 0.18, u * 0.34, u * 0.17, 0, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = 'rgba(0,0,0,0.30)';
-      ctx.beginPath(); ctx.ellipse(sx + 2 * scale, sy + u * 0.18, u * 0.24, u * 0.10, 0, 0, Math.PI * 2); ctx.fill();
-
-      const pose = unitMotion(kind, anim, frame / 60, reducedMotion.matches);
-      ctx.save();
-      ctx.translate(sx - Math.cos(angle) * pose.recoil * scale, sy + pose.bob * scale - Math.sin(angle) * pose.recoil * scale);
-      ctx.rotate(pose.roll);
+      const seconds = frame / 60;
+      const pose = unitMotion(kind, anim, seconds, reducedMotion.matches);
       let real = findReal(realUnit, kind, team, anim);
       // A completed fire clip returns to the base pose instead of flashing again.
       if (real && anim === 'firing' && real.state === 'fire' && real.rs.meta.fps > 0
-        && frame / 60 >= real.rs.meta.frames / real.rs.meta.fps) real = findReal(realUnit, kind, team, 'idle');
-      if (real) {
-        // An idle unit on a strip sheet (no base art delivered) freezes on frame 0.
-        drawReal(ctx, real.rs, angle, 0, 0, anim === 'idle' && real.state !== 'base' ? 0 : frame, scale, anim === 'firing');
-        ctx.restore();
+        && seconds >= real.rs.meta.frames / real.rs.meta.fps) real = findReal(realUnit, kind, team, 'idle');
+      if (!real) {
+        ctx.fillStyle = 'rgba(0,0,0,0.30)';
+        ctx.beginPath(); ctx.ellipse(sx + 2 * scale, sy + u * 0.18, u * 0.24, u * 0.10, 0, 0, Math.PI * 2); ctx.fill();
+        const k = unitFrames.has(`${kind}|${team}`) ? kind : 'generic';
+        const t = unitFrames.has(`${k}|${team}`) ? team : 'neutral';
+        const frames = unitFrames.get(`${k}|${t}`);
+        if (!frames) return;
+        let d = Math.round((angle / (Math.PI * 2)) * DIRS) % DIRS;
+        if (d < 0) d += DIRS;
+        const f = frames[d] ?? frames[0];
+        if (f) ctx.drawImage(f, sx - u / 2, sy - lift * scale + pose.bob * scale - u / 2, u, u);
         return;
       }
 
-      const k = unitFrames.has(`${kind}|${team}`) ? kind : 'generic';
-      const t = unitFrames.has(`${k}|${team}`) ? team : 'neutral';
-      const frames = unitFrames.get(`${k}|${t}`);
-      if (!frames) { ctx.restore(); return; }
-      let d = Math.round((angle / (Math.PI * 2)) * DIRS) % DIRS;
-      if (d < 0) d += DIRS;
-      const f = frames[d] ?? frames[0];
-      if (f) ctx.drawImage(f, -u / 2, -u / 2, u, u);
+      const { rs, state } = real;
+      const m = rs.meta;
+      const gun = findPart(realUnit, kind, team, 'turret');
+      // The gun takes the kick; a hull only rocks with it.
+      const bodyKick = gun ? pose.recoil * 0.22 : pose.recoil;
+      const bx = sx - Math.cos(aim) * bodyKick * scale;
+      const by = sy - lift * scale + pose.bob * scale - Math.sin(aim) * bodyKick * scale;
+      const heading = angle + pose.roll;
+      drawShadow(ctx, rs, heading, sx + (2 + lift * 0.55) * scale, sy + (2.6 + lift * 0.3) * scale, scale);
+
+      if (anim === 'moving' && ON_FOOT.has(kind) && !reducedMotion.matches) {
+        // Boots: seen from above, a stride is two dark shapes trading places.
+        const step = Math.sin(seconds * Math.PI * 4) * m.inGameWidthPx * 0.2 * scale;
+        const wide = m.inGameWidthPx * 0.13 * scale;
+        const c = Math.cos(angle), s = Math.sin(angle);
+        ctx.fillStyle = '#15151b';
+        for (const side of [-1, 1]) {
+          const fx = bx + c * step * side - s * wide * side, fy = by + s * step * side + c * wide * side;
+          ctx.beginPath(); ctx.ellipse(fx, fy, 3.1 * scale, 1.9 * scale, angle, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+
+      // Strips run on their own clock; rolling treads and strides only while under way.
+      const col = anim === 'moving' ? clipFrame(seconds, m.fps, m.frames)
+        : anim === 'firing' && state === 'fire' ? clipFrame(seconds, m.fps, m.frames, true) : 0;
+      drawReal(ctx, rs, heading, bx, by, col, scale);
+      if (m.rotors) {
+        const k = (m.inGameWidthPx / m.frameWidth) * scale;
+        const turn = heading + Math.PI / 2;
+        const c = Math.cos(turn), s = Math.sin(turn);
+        const blades = fan();
+        const spin = reducedMotion.matches ? 0 : frame * 0.62;
+        for (const [rx, ry, rr] of m.rotors) {
+          const ox = (rx - m.pivotX) * k, oy = (ry - m.pivotY) * k, r = rr * k;
+          const fx = bx + ox * c - oy * s, fy = by + ox * s + oy * c;
+          ctx.translate(fx, fy); ctx.rotate(spin);
+          ctx.drawImage(blades, -r, -r, r * 2, r * 2);
+          ctx.rotate(-spin); ctx.translate(-fx, -fy);
+        }
+      }
+      if (gun) drawTurret(ctx, rs, gun, heading, aim, bx, by, scale, pose.recoil);
+    },
+    drawBuildingBody(ctx, kind, team, sx, sy, frame, scale, look = INTACT) {
+      const real = findReal(realBldg, kind, team, 'idle');
+      if (!real) {
+        const b = BLDG * scale;
+        ctx.fillStyle = 'rgba(0,0,0,0.32)';
+        ctx.beginPath(); ctx.ellipse(sx + 2 * scale, sy + b * 0.23, b * 0.34, b * 0.12, 0, 0, Math.PI * 2); ctx.fill();
+        const k = bldgFrame.has(`${kind}|${team}`) ? kind : 'generic';
+        const t = bldgFrame.has(`${k}|${team}`) ? team : 'neutral';
+        const f = bldgFrame.get(`${k}|${t}`);
+        if (f) ctx.drawImage(f, sx - b / 2, sy - b / 2, b, b);
+        return;
+      }
+      const { rs } = real;
+      const m = rs.meta;
+      const dw = m.inGameWidthPx * scale, dh = dw * (m.frameHeight / m.frameWidth);
+      const built = Math.max(0, Math.min(1, look.built));
+      const left = sx - (m.pivotX / m.frameWidth) * dw, top = sy - (m.pivotY / m.frameHeight) * dh;
+      // The sun stands upper left, so height falls away to the lower right.
+      const base = top + dh * 0.86;
+      ctx.save();
+      ctx.globalAlpha *= built;
+      ctx.transform(1, 0, -0.42, -0.2, base * 0.42, base * 1.2);
+      ctx.drawImage(rs.shadow, left, top, dw, dh);
+      ctx.restore();
+
+      const variant = look.damage === 2 ? 'damage2' : look.damage === 1 ? 'damage1' : undefined;
+      const pulsing = m.glow ? 0 : clipFrame(frame / 60, m.fps, m.frames);
+      if (built < 1) {
+        const alpha = ctx.globalAlpha;
+        ctx.globalAlpha = alpha * 0.34;
+        drawReal(ctx, rs, 0, sx, sy, 0, scale, 'plan');
+        ctx.globalAlpha = alpha;
+        const rows = m.frameHeight * built;
+        const cut = m.frameHeight - rows;
+        ctx.drawImage(rs.img, 0, cut, m.frameWidth, Math.max(1, rows), left, top + dh * (1 - built), dw, dh * built);
+        return;
+      }
+      drawReal(ctx, rs, 0, sx, sy, pulsing, scale, variant);
+      const gun = findPart(realBldg, kind, team, 'turret');
+      if (gun) drawTurret(ctx, rs, gun, 0, look.aim, sx, sy, scale, look.recoil, variant);
+      if (m.glow && look.lit) {
+        // Wrecked wiring stutters; healthy lamps breathe.
+        const t = reducedMotion.matches ? 0 : frame;
+        const level = look.damage === 2 ? (Math.sin(t * 0.9) * Math.sin(t * 0.31) > 0.1 ? 0.7 : 0.12) : 0.5 + 0.28 * Math.sin(t * 0.045);
+        const alpha = ctx.globalAlpha;
+        ctx.globalAlpha = alpha * level;
+        ctx.globalCompositeOperation = 'lighter';
+        drawReal(ctx, rs, 0, sx, sy, m.frames - 1, scale);
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.globalAlpha = alpha;
+      }
+    },
+    drawHologram(ctx, kind, team, sx, sy, scale, tint) {
+      const real = findReal(realBldg, kind, team, 'idle');
+      if (!real) return;
+      drawReal(ctx, real.rs, 0, sx, sy, 0, scale, tint);
+      const gun = findPart(realBldg, kind, team, 'turret');
+      if (gun) drawTurret(ctx, real.rs, gun, 0, -Math.PI / 2, sx, sy, scale, 0, tint);
+    },
+    drawHulk(ctx, kind, team, angle, sx, sy, scale) {
+      const real = findReal(realUnit, kind, team, 'idle');
+      if (!real) return;
+      drawReal(ctx, real.rs, angle, sx, sy, 0, scale, 'hulk');
+      const gun = findPart(realUnit, kind, team, 'turret');
+      if (gun) drawTurret(ctx, real.rs, gun, angle, angle + 0.7, sx, sy, scale, -2, 'hulk');
+    },
+    drawWallLink(ctx, team, sx, sy, scale, vertical) {
+      const span = findPart(realBldg, 'wall', team, 'link');
+      if (!span) return;
+      const m = span.meta;
+      if (!vertical) { drawReal(ctx, span, 0, sx, sy, 0, scale); return; }
+      // Seen from the south, a wall running away from us is all coping: reuse the
+      // cap of the span, turned, with a thin shaded side.
+      const cap = m.frameHeight * 0.34;
+      const w = 13 * scale, len = 32 * scale;
+      ctx.fillStyle = 'rgba(5,4,9,0.35)';
+      ctx.fillRect(sx - w / 2 + 3 * scale, sy, w, len);
+      ctx.save();
+      ctx.translate(sx, sy - 5 * scale);
+      ctx.rotate(Math.PI / 2);
+      ctx.drawImage(span.img, 0, 0, m.frameWidth, cap, 0, -w / 2, len, w);
       ctx.restore();
     },
-    drawBuildingBody(ctx, kind, team, sx, sy, frame, scale) {
-      const b = BLDG * scale;
-      // grounding shadow
-      ctx.fillStyle = 'rgba(0,0,0,0.18)';
-      ctx.beginPath(); ctx.ellipse(sx + 4 * scale, sy + b * 0.23, b * 0.48, b * 0.22, 0, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = 'rgba(0,0,0,0.32)';
-      ctx.beginPath(); ctx.ellipse(sx + 2 * scale, sy + b * 0.23, b * 0.34, b * 0.12, 0, 0, Math.PI * 2); ctx.fill();
-
-      const real = findReal(realBldg, kind, team, 'idle');
-      if (real) { drawReal(ctx, real.rs, 0, sx, sy, frame, scale); return; }
-
-      const k = bldgFrame.has(`${kind}|${team}`) ? kind : 'generic';
-      const t = bldgFrame.has(`${k}|${team}`) ? team : 'neutral';
-      const f = bldgFrame.get(`${k}|${t}`);
-      if (f) ctx.drawImage(f, sx - b / 2, sy - b / 2, b, b);
+    drawIcon(ctx, kind, team, building, cx, cy, size) {
+      const real = findReal(building ? realBldg : realUnit, kind, team, 'idle');
+      if (!real) {
+        if (building) this.drawBuildingBody(ctx, kind, team, cx, cy, 0, size / BLDG);
+        else this.drawUnit(ctx, kind, team, undefined, -Math.PI / 2, cx, cy, 0, size / U, 'idle');
+        return;
+      }
+      const m = real.rs.meta;
+      const scale = size / m.inGameWidthPx;
+      // Icons centre on the picture, not on the point the sprite stands on.
+      const dx = (m.pivotX - m.frameWidth / 2) * (size / m.frameWidth), dy = (m.pivotY - m.frameHeight / 2) * (size / m.frameWidth);
+      if (!building) { this.drawUnit(ctx, kind, team, undefined, -Math.PI / 2, cx + dx, cy + dy, 0, scale, 'idle'); return; }
+      this.drawBuildingBody(ctx, kind, team, cx + dx, cy + dy, 0, scale);
+    },
+    hasTurret: (kind, team) => findPart(realUnit, kind, team, 'turret') !== null || findPart(realBldg, kind, team, 'turret') !== null,
+    muzzleReach(kind, team) {
+      const gun = findPart(realUnit, kind, team, 'turret') ?? findPart(realBldg, kind, team, 'turret') ?? findReal(realUnit, kind, team, 'idle')?.rs;
+      if (!gun) return 12;
+      return (gun.meta.pivotY / gun.meta.frameWidth) * gun.meta.inGameWidthPx * 0.92;
     },
   };
 }

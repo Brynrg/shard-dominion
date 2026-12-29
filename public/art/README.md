@@ -16,9 +16,19 @@ with the built-in procedural art — so you can add assets one at a time.
    build. `tests/unit/art_webp.test.ts` fails if a master has no derived file.
 4. Reload — the engine swaps it in automatically. No code changes needed.
 
-`manifest.json` currently registers 199 sprite sheets (141 unit animation sheets and
-58 building sheets), plus 12 presentation images. The renderer also loads 13 terrain
-textures. Procedural rendering remains the fallback for unavailable sheets.
+`manifest.json` currently registers 174 sprite sheets (97 unit and 77 building sheets),
+plus 12 presentation images. The renderer also loads five ground textures and four
+atlases from `terrain/`. Procedural rendering remains the fallback for unavailable sheets.
+
+## To change a unit, building or terrain sheet
+
+The painted sources are in `art-src/overhaul/`, one image per subject on a flat key colour.
+Replace a source, then run both scripts from the repo root (they need numpy, scipy and Pillow):
+
+    python3 scripts/art-gen/cut_sheets.py && python3 scripts/art-gen/build_webp.py
+
+`cut_sheets.py` keys, slices and recolours every source into the PNG masters, so edits made
+directly to a generated PNG are overwritten the next time it runs.
 
 The presentation PNGs were replaced in the September 2026 art pass using original
 generated illustrations. Their stable filenames preserve campaign and portrait

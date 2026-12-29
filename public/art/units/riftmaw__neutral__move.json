@@ -2,8 +2,9 @@
   "facings": 1,
   "frames": 1,
   "fps": 0,
-  "chromaKey": "#ff00ff",
   "rotateFrom": "north",
-  "inGameWidthPx": 72,
+  "inGameWidthPx": 82.81,
+  "pivotX": 112.0,
+  "pivotY": 112.0,
   "image": "riftmaw__neutral__move.png"
 }

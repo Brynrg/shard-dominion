@@ -1,0 +1,10 @@
+{
+  "facings": 1,
+  "frames": 1,
+  "fps": 0,
+  "rotateFrom": "north",
+  "inGameWidthPx": 18.11,
+  "pivotX": 80.3,
+  "pivotY": 103.9,
+  "image": "transport_apc__enemy__turret.png"
+}

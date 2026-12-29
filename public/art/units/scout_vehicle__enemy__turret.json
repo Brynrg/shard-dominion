@@ -1,0 +1,10 @@
+{
+  "facings": 1,
+  "frames": 1,
+  "fps": 0,
+  "rotateFrom": "north",
+  "inGameWidthPx": 21.07,
+  "pivotX": 81.0,
+  "pivotY": 113.2,
+  "image": "scout_vehicle__enemy__turret.png"
+}

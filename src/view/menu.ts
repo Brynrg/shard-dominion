@@ -52,107 +52,50 @@ export function takeBonus(missionId: string): number {
 export interface MissionEntry { id: string; name: string; order: number; act: 1 | 2 | 3 | 4; blurb?: string; unlocked: boolean; completed: boolean }
 export type CampaignDifficulty = 'easy' | 'normal' | 'hard';
 
+const ACT_NAMES = ['', 'ACT I · THE LANDING', 'ACT II · THE TURN', 'ACT III · THE VERDICT', 'ACT IV · GENESIS'];
+
 export function showMissionSelect(missions: readonly MissionEntry[], onPick: (id: string, difficulty: CampaignDifficulty) => void, onBack: () => void): void {
-  const el = overlay();
-  const panel = document.createElement('div');
-  panel.style.textAlign = 'center';
-  panel.innerHTML =
-    '<div style="font-size:34px;font-weight:bold;color:#ffd34d;letter-spacing:2px;">CAMPAIGN</div>' +
-    '<div style="color:#8fb7c9;margin:4px 0 20px;font-size:13px;">Operation: Aether Prime</div>';
-
-  // Difficulty selector
-  const diffLabel = document.createElement('div');
-  diffLabel.textContent = 'DIFFICULTY';
-  diffLabel.style.cssText = 'color:#9fb4cc;font-size:11px;margin-bottom:8px;font-weight:bold;';
-  panel.appendChild(diffLabel);
-
-  const diffBtns = document.createElement('div');
-  diffBtns.style.cssText = 'display:flex;gap:6px;justify-content:center;margin-bottom:16px;';
-
-  const diffOpts: CampaignDifficulty[] = ['easy', 'normal', 'hard'];
-  let currentDiff: CampaignDifficulty = 'normal';
+  const { el, panel } = screen('CAMPAIGN', 'Operation: Aether Prime', 'title_backdrop', 'wide');
+  let difficulty: CampaignDifficulty = 'normal';
   try {
     const stored = localStorage.getItem('shardDominion.campaign.difficulty');
-    if (stored === 'easy' || stored === 'normal' || stored === 'hard') currentDiff = stored;
+    if (stored === 'easy' || stored === 'normal' || stored === 'hard') difficulty = stored;
   } catch { /* ignore */ }
-
-  const updateDiffUI = (d: CampaignDifficulty) => {
-    currentDiff = d;
-    try { localStorage.setItem('shardDominion.campaign.difficulty', d); } catch { /* ignore */ }
-    Array.from(diffBtns.children).forEach((btn) => {
-      const isActive = (btn as HTMLButtonElement).dataset.v === d;
-      (btn as HTMLButtonElement).style.cssText =
-        `font-family:monospace;font-size:12px;padding:6px 12px;cursor:pointer;border-radius:4px;border:1px solid ${isActive ? '#00e5ff' : '#3a4a5a'};background:${isActive ? 'rgba(0,229,255,0.14)' : 'rgba(20,26,34,0.9)'};color:${isActive ? '#00e5ff' : '#cfe0ee'};`;
-    });
-  };
-
-  diffOpts.forEach((opt) => {
-    const b = document.createElement('button');
-    b.textContent = opt.charAt(0).toUpperCase() + opt.slice(1);
-    b.dataset.v = opt;
-    b.style.cssText =
-      `font-family:monospace;font-size:12px;padding:6px 12px;cursor:pointer;border-radius:4px;border:1px solid #3a4a5a;background:rgba(20,26,34,0.9);color:#cfe0ee;`;
-    b.onclick = () => updateDiffUI(opt);
-    diffBtns.appendChild(b);
-  });
-  updateDiffUI(currentDiff);
-  panel.appendChild(diffBtns);
-
-  // Scrollable mission list
-  const listContainer = document.createElement('div');
-  listContainer.style.cssText = 'max-height:82vh;overflow-y:auto;padding:0 12px;';
-
-  const sorted = [...missions].sort((a, b) => a.order - b.order);
-  let lastAct: number | null = null;
-
-  for (const m of sorted) {
-    // Act card and heading
-    if (m.act !== lastAct) {
-      lastAct = m.act;
-      listContainer.appendChild(actCard(`act${m.act}_card`));
-      const actNames: Record<number, string> = {
-        1: 'ACT I · THE LANDING',
-        2: 'ACT II · THE TURN',
-        3: 'ACT III · THE VERDICT',
-        4: 'ACT IV · GENESIS',
-      };
-      const heading = document.createElement('div');
-      heading.textContent = actNames[m.act] || `ACT ${m.act}`;
-      heading.style.cssText = 'font-size:12px;letter-spacing:2px;color:#8fb7c9;margin:8px 0 12px;';
-      listContainer.appendChild(heading);
-    }
-
-    // Mission row
-    const row = document.createElement('div');
-    row.style.cssText = 'margin:8px 0;';
-
-    const b = button(`${m.completed ? '✔ ' : ''}Mission ${m.order}: ${m.name}${m.unlocked ? '' : '  🔒'}`, m.unlocked && !m.completed);
-    if (!m.unlocked) {
-      b.disabled = true;
-      b.style.opacity = '0.45';
-      b.style.cursor = 'default';
-    } else {
-      b.onclick = () => onPick(m.id, currentDiff);
-    }
-    row.appendChild(b);
-
-    // Blurb
-    if (m.blurb && m.unlocked) {
-      const blurb = document.createElement('div');
-      blurb.textContent = m.blurb;
-      blurb.style.cssText = 'font-size:11px;color:#8894a4;max-width:420px;margin:-6px auto 8px;';
-      row.appendChild(blurb);
-    }
-
-    listContainer.appendChild(row);
-  }
-
-  panel.appendChild(listContainer);
-
+  const bar = node('div', 'sd-toolbar');
   const back = button('BACK');
   back.onclick = () => { el.remove(); onBack(); };
-  panel.appendChild(back);
-  el.appendChild(panel);
+  bar.append(back, choice<CampaignDifficulty>('DIFFICULTY', DIFFICULTIES, () => difficulty, d => {
+    difficulty = d;
+    try { localStorage.setItem('shardDominion.campaign.difficulty', d); } catch { /* ignore */ }
+  }));
+  panel.appendChild(bar);
+
+  const sorted = [...missions].sort((a, b) => a.order - b.order);
+  const next = sorted.find(m => m.unlocked && !m.completed);
+  let list = node('div', 'sd-missions');
+  let lastAct = 0;
+  for (const m of sorted) {
+    if (m.act !== lastAct) {
+      lastAct = m.act;
+      const act = node('section', 'sd-act');
+      const cover = node('div', 'sd-act-cover');
+      const done = sorted.filter(o => o.act === m.act && o.completed).length;
+      const total = sorted.filter(o => o.act === m.act).length;
+      cover.append(actCard(`act${m.act}_card`), node('h2', '', ACT_NAMES[m.act] ?? `ACT ${m.act}`), node('p', '', `${done} of ${total} complete`));
+      list = node('div', 'sd-missions');
+      act.append(cover, list);
+      panel.appendChild(act);
+    }
+    const b = node('button', `sd-mission${m === next ? ' is-next' : ''}${m.completed ? ' is-done' : ''}`);
+    b.type = 'button';
+    b.disabled = !m.unlocked;
+    // The act is already the section heading; the data repeats it in each name.
+    const name = m.name.replace(/^(Act [IV]+|FINALE) · /, '');
+    b.setAttribute('aria-label', `Mission ${m.order}: ${name}${m.completed ? ' (completed)' : ''}`);
+    b.append(node('span', 'sd-mission-no', m.completed ? '✓' : String(m.order)), node('strong', '', name), node('small', '', m.unlocked ? m.blurb ?? '' : 'Locked'));
+    b.onclick = () => onPick(m.id, difficulty);
+    list.appendChild(b);
+  }
 }
 
 export interface SkirmishSetup {
@@ -161,135 +104,126 @@ export interface SkirmishSetup {
   onBack: () => void;
 }
 
+const FACTIONS = [
+  { id: 'concord', name: 'Meridian Concord', line: 'Shields and discipline', art: 'player' },
+  { id: 'emberhand', name: 'The Emberhand', line: 'Salvage, stealth, fury', art: 'enemy' },
+  { id: 'shardborn', name: 'The Shardborn', line: 'Living crystal that heals', art: 'shardborn' },
+];
+
 /** Skirmish setup (FG-6): map pool + faction + difficulty, then launch. */
 export function showSkirmishSetup(o: SkirmishSetup): void {
-  const el = overlay();
-  backdrop(el, 'title_backdrop');
-  const panel = document.createElement('div');
-  panel.style.textAlign = 'center';
-  panel.innerHTML =
-    '<div style="font-size:34px;font-weight:bold;color:#ffd34d;letter-spacing:2px;">SKIRMISH</div>' +
-    '<div style="color:#8fb7c9;margin:4px 0 16px;font-size:13px;">choose your ground</div>';
+  const { el, panel } = screen('SKIRMISH', 'Choose your ground', 'title_backdrop', 'medium');
   let mapId = o.maps[0]?.id ?? 'skirmish';
   let faction = 'concord';
-  let difficulty = 'normal';
-  const group = (label: string, opts: { id: string; name: string }[], get: () => string, set: (v: string) => void): HTMLDivElement => {
-    const row = document.createElement('div');
-    row.style.cssText = 'margin:8px 0;color:#cfe0ee;font-size:12px;';
-    row.innerHTML = `<div style="color:#9fb4cc;margin-bottom:4px;">${label}</div>`;
-    const btns = document.createElement('div');
-    btns.style.cssText = 'display:flex;gap:6px;justify-content:center;flex-wrap:wrap;';
-    const style = (active: boolean): string =>
-      `font-family:monospace;font-size:12px;padding:6px 12px;cursor:pointer;border-radius:4px;border:1px solid ${active ? '#00e5ff' : '#3a4a5a'};background:${active ? 'rgba(0,229,255,0.14)' : 'rgba(20,26,34,0.9)'};color:${active ? '#00e5ff' : '#cfe0ee'};`;
-    for (const opt of opts) {
-      const b = document.createElement('button');
-      b.textContent = opt.name;
-      b.dataset.v = opt.id;
-      b.style.cssText = style(get() === opt.id);
-      b.onclick = () => {
-        set(opt.id);
-        for (const c of Array.from(btns.querySelectorAll('button'))) {
-          (c as HTMLButtonElement).style.cssText = style((c as HTMLButtonElement).dataset.v === get());
-        }
-      };
-      btns.appendChild(b);
-    }
-    row.appendChild(btns);
-    return row;
-  };
-  panel.appendChild(group('MAP', [...o.maps], () => mapId, v => { mapId = v; }));
-  panel.appendChild(group('FACTION', [
-    { id: 'concord', name: 'Meridian Concord' },
-    { id: 'emberhand', name: 'The Emberhand' },
-    { id: 'shardborn', name: 'The Shardborn' },
-  ], () => faction, v => { faction = v; }));
-  panel.appendChild(group('DIFFICULTY', [
-    { id: 'easy', name: 'Easy' }, { id: 'normal', name: 'Normal' }, { id: 'hard', name: 'Hard' },
-  ], () => difficulty, v => { difficulty = v; }));
-  const start = button('▶  START', true);
+  let difficulty: CampaignDifficulty = 'normal';
+  panel.appendChild(choice('FACTION', FACTIONS, () => faction, v => { faction = v; }, (b, opt) => {
+    b.className = 'sd-faction';
+    const pic = node('span', 'sd-faction-art');
+    pic.style.backgroundImage = `url("art/buildings/construction_yard__${opt.art}__idle.webp")`;
+    b.dataset.faction = opt.id;
+    b.replaceChildren(pic, node('strong', '', opt.name), node('small', '', opt.line));
+    b.setAttribute('aria-label', opt.name);
+  }));
+  panel.appendChild(choice('MAP', o.maps, () => mapId, v => { mapId = v; }));
+  panel.appendChild(choice<CampaignDifficulty>('DIFFICULTY', DIFFICULTIES, () => difficulty, v => { difficulty = v; }));
+  const start = button('START', true);
   start.onclick = () => o.onStart(mapId, faction, difficulty);
   const back = button('BACK');
   back.onclick = () => { el.remove(); o.onBack(); };
-  panel.appendChild(start);
-  panel.appendChild(back);
-  el.appendChild(panel);
+  const bar = node('div', 'sd-toolbar');
+  bar.append(start, back);
+  panel.appendChild(bar);
 }
 
 export interface ChallengeEntry { id: string; name: string; description: string; category: string; difficulty: string; completed: boolean }
 
 /** Challenge select screen (single-player progression): pick a challenge and run it. */
 export function showChallengeSelect(challenges: readonly ChallengeEntry[], onPick: (id: string) => void, onBack: () => void): void {
-  const el = overlay();
-  const panel = document.createElement('div');
-  panel.style.textAlign = 'center';
-  panel.innerHTML =
-    '<div style="font-size:34px;font-weight:bold;color:#ffd34d;letter-spacing:2px;">CHALLENGES</div>' +
-    '<div style="color:#8fb7c9;margin:4px 0 20px;font-size:13px;">Replayable skirmish variants</div>';
-
-  // Group by category
-  const categories = ['defense', 'speed', 'economy', 'terrain', 'management'];
-  for (const cat of categories) {
-    const catChallenges = challenges.filter(c => c.category === cat);
-    if (catChallenges.length === 0) continue;
-
-    const catDiv = document.createElement('div');
-    catDiv.style.cssText = 'margin:16px auto;max-width:400px;';
-    const catLabel = document.createElement('div');
-    catLabel.textContent = cat.toUpperCase();
-    catLabel.style.cssText = 'color:#9fb4cc;font-size:11px;margin-bottom:8px;font-weight:bold;';
-    catDiv.appendChild(catLabel);
-
-    for (const c of catChallenges) {
-      const b = button(
-        `${c.completed ? '✔ ' : ''}${c.name} [${c.difficulty.toUpperCase().slice(0, 1)}]`,
-        !c.completed
-      );
-      b.style.cssText += ';font-size:13px;padding:10px;width:360px;text-align:left;';
-      b.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;"><span>${escapeHtml(b.textContent || '')}</span><span style="font-size:11px;color:#9fb4cc;">${escapeHtml(c.description.slice(0, 40))}…</span></div>`;
-      if (!c.completed) b.onclick = () => onPick(c.id);
-      else b.disabled = true;
-      catDiv.appendChild(b);
+  const { el, panel } = screen('CHALLENGES', 'Skirmishes with a twist', 'act2_card', 'medium');
+  const list = node('div', 'sd-missions');
+  for (const cat of ['defense', 'speed', 'economy', 'terrain', 'management']) {
+    for (const c of challenges.filter(o => o.category === cat)) {
+      const b = node('button', `sd-mission${c.completed ? ' is-done' : ''}`);
+      b.type = 'button';
+      b.disabled = c.completed;
+      b.setAttribute('aria-label', `${c.name}, ${c.difficulty}`);
+      b.append(node('span', 'sd-mission-no', c.completed ? '✓' : c.difficulty.slice(0, 1).toUpperCase()), node('strong', '', c.name), node('small', '', c.description));
+      b.onclick = () => onPick(c.id);
+      list.appendChild(b);
     }
-    panel.appendChild(catDiv);
   }
-
+  panel.appendChild(list);
   const back = button('BACK');
   back.onclick = () => { el.remove(); onBack(); };
   panel.appendChild(back);
-  el.appendChild(panel);
+}
+
+function node<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = ''): HTMLElementTagNameMap[K] {
+  const n = document.createElement(tag);
+  if (className) n.className = className;
+  if (text) n.textContent = text;
+  return n;
 }
 
 function overlay(): HTMLDivElement {
-  const el = document.createElement('div');
-  el.className = 'sd-overlay';
-  el.style.cssText = 'position:fixed;inset:0;display:flex;align-items:flex-start;justify-content:center;background:rgba(6,5,10,0.92);z-index:1000;font-family:monospace;color:#e7e2d6;overflow-y:auto;padding:24px 0;box-sizing:border-box;';
+  const el = node('div', 'sd-overlay');
   document.body.appendChild(el);
   return el;
 }
 
-// Painted backdrop behind an overlay (ART_HANDOFF §F). A missing file 404s into
-// the gradient alone — visually identical to today's flat dim, so no art = no change.
+/** An overlay with a painting, a heading and a content column. */
+function screen(title: string, subtitle: string, art: string | null, size: 'narrow' | 'medium' | 'wide' = 'narrow'): { el: HTMLDivElement; panel: HTMLDivElement } {
+  const el = overlay();
+  if (art) backdrop(el, art);
+  const panel = node('div', `sd-panel sd-${size}`);
+  panel.append(node('h1', '', title), node('p', 'sd-lede', subtitle));
+  el.appendChild(panel);
+  return { el, panel };
+}
+
+/** The painting sits under a scrim, so a missing file only costs the picture. */
 function backdrop(el: HTMLDivElement, name: string): void {
-  el.style.background =
-    `linear-gradient(90deg, rgba(5,12,22,0.9), rgba(5,12,22,0.48) 42%, rgba(5,12,22,0.08)), url("art/presentation/${name}.webp") center / cover no-repeat #080e18`;
+  el.style.setProperty('--art', `url("${new URL(`art/presentation/${name}.webp`, document.baseURI).href}")`);
 }
 
 // An act-card banner (mission select). Removes itself unless the art exists.
 function actCard(name: string): HTMLImageElement {
-  const img = document.createElement('img');
-  img.className = 'sd-act-card';
-  img.alt = name.replace(/_/g, ' ');
+  const img = node('img', 'sd-act-card');
+  img.alt = '';
   img.src = `art/presentation/${name}.webp`;
-  img.style.cssText = 'display:block;width:340px;max-width:86vw;margin:10px auto 6px;border:1px solid rgba(0,229,255,0.4);border-radius:4px;';
   img.onerror = (): void => img.remove();
   return img;
 }
 
 function button(label: string, primary = false): HTMLButtonElement {
-  const b = document.createElement('button');
-  b.textContent = label;
-  b.style.cssText = `display:block;width:280px;margin:8px auto;padding:13px;font-family:monospace;font-size:16px;font-weight:bold;cursor:pointer;border:2px solid ${primary ? '#00e5ff' : '#3a4a5a'};background:${primary ? 'rgba(0,229,255,0.14)' : 'rgba(20,26,34,0.9)'};color:${primary ? '#00e5ff' : '#cfe0ee'};border-radius:6px;`;
+  const b = node('button', primary ? 'sd-btn sd-primary' : 'sd-btn', label);
+  b.type = 'button';
   return b;
+}
+
+const DIFFICULTIES = [{ id: 'easy', name: 'Easy' }, { id: 'normal', name: 'Normal' }, { id: 'hard', name: 'Hard' }] as const;
+
+/** A labelled row of exclusive options. `dress` may replace a plain chip's contents. */
+function choice<V extends string, O extends { id: V; name: string } = { id: V; name: string }>(
+  label: string, options: readonly O[], get: () => V, set: (v: V) => void, dress?: (b: HTMLButtonElement, o: O) => void,
+): HTMLDivElement {
+  const row = node('div', 'sd-choice');
+  row.setAttribute('role', 'group');
+  row.setAttribute('aria-label', label);
+  row.appendChild(node('span', 'sd-choice-label', label));
+  const chips = node('div', 'sd-chips');
+  const all = options.map(o => {
+    const b = node('button', 'sd-seg', o.name);
+    b.type = 'button';
+    dress?.(b, o);
+    b.onclick = () => { set(o.id); sync(); };
+    chips.appendChild(b);
+    return b;
+  });
+  const sync = (): void => all.forEach((b, i) => b.setAttribute('aria-pressed', String(options[i]!.id === get())));
+  sync();
+  row.appendChild(chips);
+  return row;
 }
 
 function escapeHtml(s: string): string {
@@ -307,9 +241,9 @@ export function showTitleMenu(onSelect: (missionId: string | { _challenge: strin
     '<div class="sd-eyebrow">AETHER PRIME · COMMAND INTERFACE</div>' +
     '<h1>SHARD <span>DOMINION</span></h1>' +
     '<p class="sd-subtitle">The world beneath us is waking.<br>Command the war for Shard.</p>';
-  const campaign = button('▶  CAMPAIGN', true);
+  const campaign = button('CAMPAIGN', true);
   const skirmish = button('SKIRMISH');
-  const challenges = button('⭐  CHALLENGES');
+  const challenges = button('CHALLENGES');
   const multi = button('MULTIPLAYER (EXPERIMENTAL)');
   // Remove THIS overlay before handing off (mission select stacks its own).
   campaign.onclick = () => { el.remove(); onSelect(campaignMissionId); };
@@ -320,7 +254,7 @@ export function showTitleMenu(onSelect: (missionId: string | { _challenge: strin
   panel.appendChild(skirmish);
   panel.appendChild(challenges);
   panel.appendChild(multi);
-  const settingsBtn = button('⚙  SETTINGS');
+  const settingsBtn = button('SETTINGS');
   settingsBtn.onclick = () => showSettingsPanel({ settings: makeSettings() });
   panel.appendChild(settingsBtn);
   const footer = document.createElement('div');
@@ -331,13 +265,10 @@ export function showTitleMenu(onSelect: (missionId: string | { _challenge: strin
   try {
     const hist = JSON.parse(localStorage.getItem('shardDominion.saves') ?? '[]') as { label: string; payload: { missionId: string; faction?: string; difficulty?: string } }[];
     if (hist.length > 0) {
-      const rb = button(`🎞 REPLAYS (${hist.length})`);
+      const rb = button(`REPLAYS (${hist.length})`);
       rb.onclick = () => {
         el.remove();
-        const rl = overlay();
-        const rp = document.createElement('div');
-        rp.style.textAlign = 'center';
-        rp.innerHTML = '<div style="font-size:30px;font-weight:bold;color:#ffd34d;letter-spacing:2px;">REPLAYS</div><div style="color:#8fb7c9;margin:4px 0 16px;font-size:12px;">deterministic sim — every save replays exactly</div>';
+        const { el: rl, panel: rp } = screen('REPLAYS', 'Every saved match plays back exactly', 'act3_card');
         for (const h of hist) {
           const b = button(h.label);
           b.onclick = () => {
@@ -351,7 +282,6 @@ export function showTitleMenu(onSelect: (missionId: string | { _challenge: strin
         const back = button('BACK');
         back.onclick = () => { rl.remove(); showTitleMenu(onSelect, campaignMissionId); };
         rp.appendChild(back);
-        rl.appendChild(rp);
       };
       panel.appendChild(rb);
     }
@@ -360,7 +290,7 @@ export function showTitleMenu(onSelect: (missionId: string | { _challenge: strin
   try {
     const save = parseSave(localStorage.getItem('shardDominion.save'));
     if (save) {
-      const cont = button('⏵ CONTINUE SAVED MATCH');
+      const cont = button('CONTINUE SAVED MATCH');
       cont.onclick = () => {
         location.search = `?mission=${save.missionId}&continue=1&faction=${save.faction ?? 'concord'}&difficulty=${save.difficulty ?? 'normal'}`;
       };
@@ -391,100 +321,66 @@ export interface PauseOpts {
 
 /** The in-match pause menu (FG-1). Returns a close function (also used by Resume). */
 export function showPauseMenu(o: PauseOpts): () => void {
-  const el = overlay();
+  const { el, panel } = screen('PAUSED', 'The battlefield holds its breath', null);
   el.classList.add('sd-pause');
-  const panel = document.createElement('div');
-  panel.style.cssText = 'text-align:center;max-width:420px;';
-  panel.innerHTML =
-    '<div style="font-size:38px;font-weight:bold;color:#ffd34d;letter-spacing:3px;">PAUSED</div>' +
-    '<div style="color:#8fb7c9;margin:4px 0 18px;font-size:13px;">the battlefield holds its breath</div>';
 
-  // Volume row.
-  const volRow = document.createElement('div');
-  volRow.style.cssText = 'display:flex;align-items:center;gap:10px;justify-content:center;margin:10px 0;color:#cfe0ee;font-size:13px;';
-  volRow.innerHTML = '<span>VOLUME</span>';
-  const vol = document.createElement('input');
+  const resume = button('RESUME', true);
+  resume.onclick = () => o.onResume();
+  panel.appendChild(resume);
+
+  const vol = node('input');
   vol.type = 'range'; vol.min = '0'; vol.max = '100'; vol.value = String(Math.round(o.audio.getVolume() * 100));
-  vol.style.width = '160px';
+  vol.setAttribute('aria-label', 'Volume');
   vol.oninput = () => o.audio.setVolume(Number(vol.value) / 100);
-  const mute = document.createElement('button');
-  const muteLabel = (): string => (o.audio.isMuted() ? 'UNMUTE' : 'MUTE');
-  mute.textContent = muteLabel();
-  mute.style.cssText = 'font-family:monospace;font-size:11px;padding:4px 10px;cursor:pointer;background:rgba(20,26,34,0.9);color:#cfe0ee;border:1px solid #3a4a5a;border-radius:4px;';
-  mute.onclick = () => { o.audio.setMuted(!o.audio.isMuted()); mute.textContent = muteLabel(); };
-  volRow.appendChild(vol); volRow.appendChild(mute);
-  panel.appendChild(volRow);
+  const mute = node('button', 'sd-seg');
+  mute.type = 'button';
+  const muteLabel = (): void => { mute.textContent = o.audio.isMuted() ? 'UNMUTE' : 'MUTE'; };
+  muteLabel();
+  mute.onclick = () => { o.audio.setMuted(!o.audio.isMuted()); muteLabel(); };
+  const volume = node('div', 'sd-choice');
+  const volChips = node('div', 'sd-chips');
+  volChips.append(vol, mute);
+  volume.append(node('span', 'sd-choice-label', 'VOLUME'), volChips);
+  panel.appendChild(volume);
 
-  // Speed row.
-  const spdRow = document.createElement('div');
-  spdRow.style.cssText = 'display:flex;align-items:center;gap:6px;justify-content:center;margin:6px 0 14px;color:#cfe0ee;font-size:13px;';
-  spdRow.innerHTML = '<span>SPEED</span>';
-  for (const s of [0.5, 1, 1.5, 2]) {
-    const b = document.createElement('button');
-    const style = (active: boolean): string =>
-      `font-family:monospace;font-size:11px;padding:4px 10px;cursor:pointer;border-radius:4px;border:1px solid ${active ? '#00e5ff' : '#3a4a5a'};background:${active ? 'rgba(0,229,255,0.14)' : 'rgba(20,26,34,0.9)'};color:${active ? '#00e5ff' : '#cfe0ee'};`;
-    b.textContent = `${s}×`;
-    b.style.cssText = style(o.getSpeed() === s);
-    b.onclick = () => {
-      o.setSpeed(s);
-      for (const child of Array.from(spdRow.querySelectorAll('button'))) {
-        (child as HTMLButtonElement).style.cssText = style(child.textContent === `${s}×`);
-      }
-    };
-    spdRow.appendChild(b);
+  panel.appendChild(choice('SPEED', ['0.5', '1', '1.5', '2'].map(id => ({ id, name: `${id}×` })), () => String(o.getSpeed()), v => o.setSpeed(Number(v))));
+
+  // Accessibility: colorblind team-shape markers (○ own / ▲ hostile).
+  const onOff = (label: string, id: string, get: () => boolean, set: (on: boolean) => void, onText = 'ON'): void => {
+    const row = node('div', 'sd-choice');
+    const chips = node('div', 'sd-chips');
+    const b = node('button', 'sd-seg');
+    b.type = 'button'; b.id = id;
+    const sync = (): void => { b.textContent = get() ? onText : 'OFF'; b.setAttribute('aria-pressed', String(get())); };
+    b.onclick = () => { set(!get()); sync(); };
+    sync();
+    chips.appendChild(b);
+    row.append(node('span', 'sd-choice-label', label), chips);
+    panel.appendChild(row);
+  };
+  if (o.getTeamShapes && o.setTeamShapes) onOff('TEAM SHAPES', 'sd-a11y-shapes', o.getTeamShapes, o.setTeamShapes, 'ON  (○ own / ▲ enemy)');
+  // EVA voice (v0.52): the battle-computer announcements.
+  if (o.getEvaVoice && o.setEvaVoice) onOff('EVA VOICE', 'sd-eva-voice', o.getEvaVoice, o.setEvaVoice);
+
+  if (o.onSettings) {
+    const settingsBtn = button('SETTINGS');
+    settingsBtn.onclick = () => o.onSettings!();
+    panel.appendChild(settingsBtn);
   }
-  panel.appendChild(spdRow);
-
-  // Accessibility row: colorblind team-shape markers (○ own / ▲ hostile).
-  if (o.getTeamShapes && o.setTeamShapes) {
-    const a11yRow = document.createElement('div');
-    a11yRow.style.cssText = 'display:flex;align-items:center;gap:10px;justify-content:center;margin:2px 0 14px;color:#cfe0ee;font-size:13px;';
-    a11yRow.innerHTML = '<span>TEAM SHAPES</span>';
-    const tog = document.createElement('button');
-    tog.id = 'sd-a11y-shapes';
-    const style = (on: boolean): string =>
-      `font-family:monospace;font-size:11px;padding:4px 10px;cursor:pointer;border-radius:4px;border:1px solid ${on ? '#00e5ff' : '#3a4a5a'};background:${on ? 'rgba(0,229,255,0.14)' : 'rgba(20,26,34,0.9)'};color:${on ? '#00e5ff' : '#cfe0ee'};`;
-    const label = (): string => (o.getTeamShapes!() ? 'ON  (○ own / ▲ enemy)' : 'OFF');
-    tog.textContent = label();
-    tog.style.cssText = style(o.getTeamShapes());
-    tog.onclick = () => {
-      o.setTeamShapes!(!o.getTeamShapes!());
-      tog.textContent = label();
-      tog.style.cssText = style(o.getTeamShapes!());
-    };
-    a11yRow.appendChild(tog);
-    panel.appendChild(a11yRow);
+  if (o.onSave) {
+    const save = button('SAVE MATCH');
+    save.onclick = () => { o.onSave!(); save.textContent = 'SAVED ✓'; };
+    panel.appendChild(save);
   }
+  const restart = button('RESTART MISSION');
+  restart.onclick = () => o.onRestart();
+  const menu = button('MAIN MENU');
+  menu.onclick = () => o.onMenu();
+  panel.append(restart, menu);
 
-  // EVA voice row (v0.52): the battle-computer announcements.
-  if (o.getEvaVoice && o.setEvaVoice) {
-    const evaRow = document.createElement('div');
-    evaRow.style.cssText = 'display:flex;align-items:center;gap:10px;justify-content:center;margin:2px 0 14px;color:#cfe0ee;font-size:13px;';
-    evaRow.innerHTML = '<span>EVA VOICE</span>';
-    const tog = document.createElement('button');
-    tog.id = 'sd-eva-voice';
-    const style = (on: boolean): string =>
-      `font-family:monospace;font-size:11px;padding:4px 10px;cursor:pointer;border-radius:4px;border:1px solid ${on ? '#00e5ff' : '#3a4a5a'};background:${on ? 'rgba(0,229,255,0.14)' : 'rgba(20,26,34,0.9)'};color:${on ? '#00e5ff' : '#cfe0ee'};`;
-    tog.textContent = o.getEvaVoice() ? 'ON' : 'OFF';
-    tog.style.cssText = style(o.getEvaVoice());
-    tog.onclick = () => {
-      o.setEvaVoice!(!o.getEvaVoice!());
-      tog.textContent = o.getEvaVoice!() ? 'ON' : 'OFF';
-      tog.style.cssText = style(o.getEvaVoice!());
-    };
-    evaRow.appendChild(tog);
-    panel.appendChild(evaRow);
-  }
-
-  panel.style.maxHeight = '90vh';
-  panel.style.overflowY = 'auto';
-  const guide = document.createElement('details');
-  guide.style.cssText = 'text-align:left;max-width:400px;margin:12px auto;color:#cfe0ee;font:12px/1.7 system-ui;';
-  const summary = document.createElement('summary');
-  summary.textContent = 'CONTROLS & TACTICS';
-  summary.style.cssText = 'cursor:pointer;color:#e9c47d;padding:8px 0;';
-  guide.appendChild(summary);
-  const tips = document.createElement('div');
+  const guide = node('details', 'sd-guide');
+  guide.appendChild(node('summary', '', 'CONTROLS & TACTICS'));
+  const tips = node('div');
   tips.innerHTML = [
     '<b>Select:</b> click or drag; Shift-click toggles a unit; Shift-drag adds troops.',
     '<b>Order:</b> right-click to move, attack, mine, or set a selected factory’s rally point. Shift queues routes.',
@@ -497,28 +393,9 @@ export function showPauseMenu(o: PauseOpts): () => void {
     '<b>Touch:</b> tap selects, or orders when units are selected; long-press orders; drag box-selects; two fingers pan and pinch-zoom; two-finger tap deselects.',
     '<b>Match:</b> P pauses, M mutes, +/− changes speed, Alt+Enter toggles fullscreen.',
     '<b>Tactics:</b> protect harvesters, expand power before factories, and use multiple production buildings to train in parallel.',
-  ].map(line => `<p style="margin:6px 0">${line}</p>`).join('');
+  ].map(line => `<p>${line}</p>`).join('');
   guide.appendChild(tips);
   panel.appendChild(guide);
-
-  const resume = button('▶  RESUME', true);
-  resume.onclick = () => o.onResume();
-  if (o.onSettings) {
-    const settingsBtn = button('⚙  SETTINGS');
-    settingsBtn.onclick = () => o.onSettings!();
-    panel.appendChild(settingsBtn);
-  }
-  if (o.onSave) {
-    const save = button('💾 SAVE MATCH');
-    save.onclick = () => { o.onSave!(); save.textContent = '💾 SAVED ✓'; };
-    panel.appendChild(save);
-  }
-  const restart = button('RESTART MISSION');
-  restart.onclick = () => o.onRestart();
-  const menu = button('MAIN MENU');
-  menu.onclick = () => o.onMenu();
-  panel.appendChild(resume); panel.appendChild(restart); panel.appendChild(menu);
-  el.appendChild(panel);
   return () => el.remove();
 }
 
@@ -533,21 +410,16 @@ export interface EndOpts {
 
 /** The debrief screen after a mission ends, with navigation buttons. */
 export function showEndScreen(o: EndOpts): void {
-  const el = overlay();
-  const panel = document.createElement('div');
-  panel.style.cssText = 'text-align:center;max-width:600px;padding:0 24px;';
-  const title = o.won ? 'VICTORY' : 'DEFEAT';
-  const color = o.won ? '#4caf50' : '#e24a4a';
-  panel.innerHTML =
-    `<div style="font-size:50px;font-weight:bold;color:${color};letter-spacing:4px;">${title}</div>` +
-    `<div style="color:#9fb4cc;margin:4px 0 20px;font-size:15px;">${escapeHtml(o.missionName)}</div>` +
-    `<div style="color:#cfc9bd;font-size:14px;line-height:1.55;margin-bottom:24px;">${o.debrief.map(escapeHtml).join('<br>')}</div>`;
-  if (o.won && o.onNext) { const b = button('▶  NEXT MISSION', true); b.onclick = o.onNext; panel.appendChild(b); }
+  const { el, panel } = screen(o.won ? 'VICTORY' : 'DEFEAT', o.missionName, o.won ? 'credits_backdrop' : 'act3_card', 'medium');
+  el.classList.add('sd-end', o.won ? 'is-won' : 'is-lost');
+  const debrief = node('div', 'sd-debrief');
+  debrief.innerHTML = o.debrief.map(escapeHtml).join('<br>');
+  panel.appendChild(debrief);
+  if (o.won && o.onNext) { const b = button('NEXT MISSION', true); b.onclick = o.onNext; panel.appendChild(b); }
   if (!o.won && o.onRetry) { const b = button('RETRY', true); b.onclick = o.onRetry; panel.appendChild(b); }
   const menu = button('MAIN MENU', !(o.won && o.onNext) && !(!o.won && o.onRetry));
   menu.onclick = o.onMenu;
   panel.appendChild(menu);
-  el.appendChild(panel);
 }
 
 export interface DevMenuOpts {
@@ -560,30 +432,25 @@ export interface DevMenuOpts {
 
 /** Dev mission kit (XP-1): launch any registered mission, or paste mission JSON. */
 export function showDevMenu(o: DevMenuOpts): void {
-  const el = overlay();
-  const panel = document.createElement('div');
-  panel.style.cssText = 'text-align:center;max-width:640px;width:90%;';
-  panel.innerHTML =
-    '<div style="font-size:30px;font-weight:bold;color:#ffd34d;letter-spacing:2px;">MISSION KIT</div>' +
-    '<div style="color:#8fb7c9;margin:4px 0 14px;font-size:12px;">dev tooling — launch registered missions or paste mission JSON (validated)</div>';
+  const { panel } = screen('MISSION KIT', 'Launch a registered mission, or paste mission JSON (validated)', null, 'medium');
   const list = document.createElement('div');
-  list.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;justify-content:center;margin-bottom:14px;';
+  list.className = 'sd-chips';
   for (const m of o.missions) {
     const b = document.createElement('button');
     b.textContent = m.name;
-    b.style.cssText = 'font-family:monospace;font-size:11px;padding:5px 10px;cursor:pointer;border:1px solid #3a4a5a;background:rgba(20,26,34,0.9);color:#cfe0ee;border-radius:4px;';
+    b.className = 'sd-seg';
     b.onclick = () => o.onLaunch(m.id);
     list.appendChild(b);
   }
   panel.appendChild(list);
   const ta = document.createElement('textarea');
   ta.placeholder = '{ "id": "my_test", "name": "…", … }  — paste a mission JSON here';
-  ta.style.cssText = 'width:100%;height:220px;background:#0a0d12;color:#cfe0ee;border:1px solid #3a4a5a;border-radius:6px;font-family:monospace;font-size:11px;padding:8px;box-sizing:border-box;';
+  ta.className = 'sd-json';
   panel.appendChild(ta);
   const err = document.createElement('div');
-  err.style.cssText = 'color:#e24a4a;font-size:11px;min-height:16px;margin:6px 0;text-align:left;font-family:monospace;';
+  err.className = 'sd-error';
   panel.appendChild(err);
-  const launch = button('▶  VALIDATE + LAUNCH JSON', true);
+  const launch = button('VALIDATE + LAUNCH JSON', true);
   launch.onclick = () => {
     const msg = o.validate(ta.value);
     if (msg) { err.textContent = msg; return; }
@@ -593,7 +460,6 @@ export function showDevMenu(o: DevMenuOpts): void {
   back.onclick = () => { location.search = ''; };
   panel.appendChild(launch);
   panel.appendChild(back);
-  el.appendChild(panel);
 }
 
 /** XP-3: bank end-of-mission carry — the hero's kill count + veteran reserve points. */
@@ -612,78 +478,47 @@ export function spendReserve(points: number): void {
 /** XP-3: pre-mission Deployment panel — spend Veteran Reserve on starting bonuses.
  *  Shown over the (paused) briefing; each spend applies live via the callbacks. */
 export function showDeployment(reserve: number, apply: { vetSquad(): void; credits(): void }): void {
-  const el = overlay();
   let left = reserve;
-  const panel = document.createElement('div');
-  panel.style.cssText = 'text-align:center;max-width:460px;';
-  const title = document.createElement('div');
-  title.innerHTML = '<div style="font-size:30px;font-weight:bold;color:#ffd34d;letter-spacing:2px;">DEPLOYMENT</div>';
-  const count = document.createElement('div');
-  count.style.cssText = 'color:#8fb7c9;margin:4px 0 14px;font-size:13px;';
-  const upd = (): void => { count.textContent = `VETERAN RESERVE: ${left} pt${left === 1 ? '' : 's'} — survivors of past battles`; };
+  const { el, panel } = screen('DEPLOYMENT', '', 'act2_card');
+  const count = panel.querySelector('.sd-lede')!;
+  const upd = (): void => { count.textContent = `Veteran reserve: ${left} pt${left === 1 ? '' : 's'}, survivors of past battles`; };
   upd();
-  panel.appendChild(title); panel.appendChild(count);
   const mk = (label: string, fn: () => void): HTMLButtonElement => {
     const b = button(label, true);
     b.onclick = () => { if (left <= 0) return; left -= 1; spendReserve(1); fn(); upd(); if (left <= 0) { el.remove(); } };
     panel.appendChild(b); return b;
   };
-  mk('⚔ DEPLOY A VETERAN SQUAD  (−1)', apply.vetSquad);
-  mk('◈ +200 STARTING CREDITS  (−1)', apply.credits);
+  mk('DEPLOY A VETERAN SQUAD  (−1)', apply.vetSquad);
+  mk('+200 STARTING CREDITS  (−1)', apply.credits);
   const done = button('BEGIN MISSION');
   done.onclick = () => el.remove();
   panel.appendChild(done);
-  el.appendChild(panel);
 }
 
 /** XP-6: the pre-mission CHOICE panel (M14 Seal/Harness). Blocks over the briefing. */
 export function showChoice(prompt: string, options: readonly { id: string; label: string; blurb: string }[], onPick: (id: string) => void): void {
-  const el = overlay();
-  const panel = document.createElement('div');
-  panel.style.cssText = 'text-align:center;max-width:560px;padding:0 20px;';
-  panel.innerHTML =
-    '<div style="font-size:28px;font-weight:bold;color:#ffd34d;letter-spacing:2px;">THE CHOICE</div>' +
-    `<div style="color:#cfc9bd;margin:10px 0 18px;font-size:14px;line-height:1.5;">${escapeHtml(prompt)}</div>`;
+  const { el, panel } = screen('THE CHOICE', prompt, 'act3_card', 'medium');
   for (const o of options) {
     const b = button(o.label, true);
-    b.style.width = '360px';
+    b.appendChild(node('small', '', o.blurb));
+    b.setAttribute('aria-label', o.label);
     b.onclick = () => { el.remove(); onPick(o.id); };
-    const blurb = document.createElement('div');
-    blurb.style.cssText = 'color:#8894a4;font-size:11px;margin:-4px auto 10px;max-width:360px;';
-    blurb.textContent = o.blurb;
     panel.appendChild(b);
-    panel.appendChild(blurb);
   }
-  el.appendChild(panel);
 }
 
 /** XP-6: the campaign credits roll. */
 export function showCredits(onDone: () => void): void {
-  const el = overlay();
-  backdrop(el, 'credits_backdrop');
-  const panel = document.createElement('div');
-  panel.style.cssText = 'text-align:center;max-width:560px;';
-  panel.innerHTML = [
-    '<div style="font-size:34px;font-weight:bold;color:#ffd34d;letter-spacing:3px;margin-bottom:18px;">SHARD DOMINION</div>',
-    '<div style="color:#8fb7c9;font-size:13px;margin-bottom:22px;">ACT I · OPERATION AETHER PRIME — ACT II · THE WAKING DEEP</div>',
-    '<div style="color:#cfc9bd;font-size:13px;line-height:2;">',
-    'A war for a planet that was never empty.<br><br>',
-    'THE WARDEN — you<br>',
-    'SERA VANE — the Ashen Warlord<br>',
-    'MARSHAL CORR — the renegade<br>',
-    'DIRECTOR HALEX — Project Cauterize<br>',
-    'BROKER YSSEL — the Syndicate<br>',
-    'THE CHORUS — the planet, listening<br><br>',
-    'Built slice by slice on a pure deterministic sim.<br>',
-    'Every mechanic verified before it shipped.<br><br>',
-    'AETHER PRIME WILL REMEMBER WHAT YOU CHOSE.',
-    '</div>',
-  ].join('');
+  const { el, panel } = screen('SHARD DOMINION', 'A war for a planet that was never empty', 'credits_backdrop');
+  const cast = node('dl', 'sd-cast');
+  for (const [who, what] of [
+    ['The Warden', 'you'], ['Sera Vane', 'the Ashen Warlord'], ['Marshal Corr', 'the renegade'],
+    ['Director Halex', 'Project Cauterize'], ['Broker Yssel', 'the Syndicate'], ['The Chorus', 'the planet, listening'],
+  ] as const) cast.append(node('dt', '', who), node('dd', '', what));
+  panel.append(cast, node('p', 'sd-lede', 'Aether Prime will remember what you chose.'));
   const done = button('MAIN MENU', true);
-  done.style.marginTop = '24px';
   done.onclick = () => { el.remove(); onDone(); };
   panel.appendChild(done);
-  el.appendChild(panel);
 }
 
 
@@ -696,23 +531,14 @@ export interface MultiplayerOpts {
 }
 
 export function showMultiplayerSetup(o: MultiplayerOpts): void {
-  const el = overlay();
-  backdrop(el, 'title_backdrop');
-  const panel = document.createElement('div');
-  panel.style.cssText = 'text-align:center;max-width:560px;';
-  panel.innerHTML =
-    '<div style="font-size:34px;font-weight:bold;color:#ffd34d;letter-spacing:2px;">MULTIPLAYER</div>' +
-    '<div style="color:#8fb7c9;margin:4px 0 18px;font-size:13px;">Experimental 1v1 lockstep — run a local relay (`node server/relay.mjs`). No public relay is deployed; https pages cannot open the default ws:// host.</div>';
+  const { el, panel } = screen('MULTIPLAYER', 'Experimental 1v1 lockstep over a relay you run yourself (node server/relay.mjs). There is no public relay, and https pages cannot open the default ws:// host.', 'title_backdrop', 'medium');
 
   const field = (label: string, value: string): { row: HTMLDivElement; input: HTMLInputElement } => {
-    const row = document.createElement('div');
-    row.style.cssText = 'display:flex;align-items:center;gap:10px;justify-content:center;margin:8px 0;color:#cfe0ee;font-size:13px;';
-    const span = document.createElement('span');
-    span.textContent = label; span.style.cssText = 'width:70px;text-align:right;';
-    const input = document.createElement('input');
+    const row = node('div', 'sd-choice');
+    const input = node('input', 'sd-field');
     input.type = 'text'; input.value = value;
-    input.style.cssText = 'font-family:monospace;font-size:13px;padding:6px 10px;width:280px;background:rgba(10,14,20,0.9);color:#e7f3ff;border:1px solid #3a4a5a;border-radius:4px;';
-    row.appendChild(span); row.appendChild(input);
+    input.setAttribute('aria-label', label);
+    row.append(node('span', 'sd-choice-label', label), input);
     return { row, input };
   };
 
@@ -724,42 +550,25 @@ export function showMultiplayerSetup(o: MultiplayerOpts): void {
   panel.appendChild(relayF.row);
   panel.appendChild(roomF.row);
 
-  // Mode row.
   let mode: '1v1' | '2v2' = '1v1';
-  const modeRow = document.createElement('div');
-  modeRow.style.cssText = 'display:flex;align-items:center;gap:6px;justify-content:center;margin:8px 0 4px;color:#cfe0ee;font-size:13px;';
-  modeRow.innerHTML = '<span>MODE</span>';
-  const modeBtns: HTMLButtonElement[] = [];
-  for (const m of ['1v1', '2v2'] as const) {
-    const b = document.createElement('button');
-    const style = (on: boolean): string =>
-      `font-family:monospace;font-size:11px;padding:4px 12px;cursor:pointer;border-radius:4px;border:1px solid ${on ? '#00e5ff' : '#3a4a5a'};background:${on ? 'rgba(0,229,255,0.14)' : 'rgba(20,26,34,0.9)'};color:${on ? '#00e5ff' : '#cfe0ee'};`;
-    b.textContent = m; b.style.cssText = style(m === mode);
-    b.onclick = () => { mode = m; for (const [i, bb] of modeBtns.entries()) bb.style.cssText = style((['1v1', '2v2'] as const)[i] === mode); };
-    modeBtns.push(b); modeRow.appendChild(b);
-  }
-  panel.appendChild(modeRow);
+  panel.appendChild(choice<'1v1' | '2v2'>('MODE', [{ id: '1v1', name: '1v1' }, { id: '2v2', name: '2v2' }], () => mode, m => { mode = m; refreshInvite(); }));
 
   // Live invite link + copy — the other player opens exactly this URL.
-  const invite = document.createElement('div');
-  invite.style.cssText = 'margin:12px auto 4px;padding:8px 10px;max-width:520px;background:rgba(10,14,20,0.85);border:1px solid #2a3a4a;border-radius:4px;color:#9fd8a9;font-size:11px;font-family:monospace;word-break:break-all;';
+  const invite = node('div', 'sd-invite');
   const inviteUrl = (): string => {
     const q = new URLSearchParams({ mp: '1', room: roomF.input.value.trim() || 'duel', relay: relayF.input.value.trim() });
     if (mode === '2v2') q.set('mode', '2v2');
     return `${location.origin}${location.pathname}?${q.toString()}`;
   };
-  const refreshInvite = (): void => { invite.textContent = `INVITE (send to the other player): ${inviteUrl()}`; };
+  function refreshInvite(): void { invite.textContent = `INVITE (send to the other player): ${inviteUrl()}`; }
   relayF.input.oninput = refreshInvite; roomF.input.oninput = refreshInvite;
-  for (const b of modeBtns) b.addEventListener('click', refreshInvite);
   refreshInvite();
   panel.appendChild(invite);
-  const copy = document.createElement('button');
-  copy.textContent = '⧉ COPY INVITE LINK';
-  copy.style.cssText = 'font-family:monospace;font-size:11px;margin:2px 0 12px;padding:4px 12px;cursor:pointer;background:rgba(20,26,34,0.9);color:#cfe0ee;border:1px solid #3a4a5a;border-radius:4px;';
-  copy.onclick = () => { void navigator.clipboard?.writeText(inviteUrl()).then(() => { copy.textContent = '⧉ COPIED ✓'; }); };
+  const copy = button('COPY INVITE LINK');
+  copy.onclick = () => { void navigator.clipboard?.writeText(inviteUrl()).then(() => { copy.textContent = 'COPIED ✓'; }); };
   panel.appendChild(copy);
 
-  const start = button('▶  ENTER ROOM', true);
+  const start = button('ENTER ROOM', true);
   start.onclick = () => {
     try { localStorage.setItem('shardDominion.mp.relay', relayF.input.value.trim()); } catch { /* storage unavailable */ }
     el.remove();
@@ -767,6 +576,5 @@ export function showMultiplayerSetup(o: MultiplayerOpts): void {
   };
   const back = button('BACK');
   back.onclick = () => { el.remove(); o.onBack(); };
-  panel.appendChild(start); panel.appendChild(back);
-  el.appendChild(panel);
+  panel.append(start, back);
 }

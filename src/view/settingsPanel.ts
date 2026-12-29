@@ -97,7 +97,7 @@ export function showSettingsPanel(o: SettingsPanelOpts): void {
     controls.appendChild(fs);
     panel.appendChild(fsRow);
   }
-  panel.appendChild(toggle('Screen shake', 'Only when a structure is destroyed in view',
+  panel.appendChild(toggle('Screen shake', 'Heavy shells and explosions jolt the view',
     () => settings.get().screenShake, v => settings.update({ screenShake: v })));
 
   panel.appendChild(heading('CAMERA'));
@@ -198,5 +198,5 @@ export function showSettingsPanel(o: SettingsPanelOpts): void {
   done.onclick = close;
   window.addEventListener('keydown', onKey, { capture: true });
   document.body.appendChild(el);
-  done.focus();
+  done.focus({ preventScroll: true });
 }

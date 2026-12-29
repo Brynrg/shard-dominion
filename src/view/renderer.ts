@@ -5,7 +5,6 @@ import type { Camera, WorldPos, TilePos } from '../sim/coords.js';
 import { worldToScreen, tileToWorldCenter, worldToTile } from '../sim/coords.js';
 import { TILE_SIZE_PX, TILE_SUBUNITS } from '../sim/coords.js';
 import { accumulate, runTick, STEP_MS, type SimSystem } from '../sim/loop.js';
-import { dampedTravel } from './motion.js';
 import { makeHUD } from './hud.js';
 import { validatePlacement, type ConfirmationMarker } from '../sim/systems/command.js';
 import type { StructureDef } from '../loaders/structures.js';
@@ -13,37 +12,23 @@ import type { WeaponsFile } from '../loaders/schemas.js';
 import type { Refinement } from '../loaders/refinements.js';
 import type { Onboarding } from './onboarding.js';
 import type { EntityId } from '../sim/ids.js';
-import { makeSpriteBank, type SpriteBank, type UnitAnim } from './spritebank.js';
+import { makeSpriteBank, paintsFor, ON_FOOT, type BuildingLook, type SpriteBank, type UnitAnim } from './spritebank.js';
+import { makeGround } from './ground.js';
+import { makeFog } from './fog.js';
+import { makeFx, shotStyle, type DeathKind, type ImpactKind } from './fx.js';
+import { font, INK } from './theme.js';
 import { hpColor, makeSelectionPanel } from './selectionPanel.js';
 import type { Stage } from './stage.js';
 import {
-  hashStr, shatterFacetRect, chamferedRectPath, hexFacetPath,
-  jitteredLine, buildCrackNetwork, drawCrackNetwork, type CrackBranch,
+  hashStr, chamferedRectPath,
+  buildCrackNetwork, drawCrackNetwork, type CrackBranch,
 } from './facet.js';
 
-// ── Terrain palette — "Obsidian Bloom": basalt facet field. Ground steps stay
-// within a cool #16141c-ish dark family (legible but moody); impassable rock goes
-// warmer/darker toward #0c0b10; Shard resource keeps its own violet-crystal family
-// (deliberately NOT magenta — magenta is reserved solely for the corruption/Avarice
-// alarm so the two never read as the same signal). Each tile still gets baked
-// grain/detail (bakeTerrain(), NOT per-frame — see the render-cost note there).
-interface TerrainStyle { base: string; dark: string; light: string; }
-const TERRAIN: Record<string, TerrainStyle> = {
-  SAND:       { base: '#1e1a29', dark: '#171420', light: '#332c47' },
-  DEEP_SAND:  { base: '#191623', dark: '#13111a', light: '#2b2439' },
-  DUNE:       { base: '#211d2c', dark: '#191623', light: '#3a3350' },
-  ROCK:       { base: '#141118', dark: '#0f0d12', light: '#221d29' },
-  SHARD:      { base: '#241f36', dark: '#1a1626', light: '#4a3d68' },
-  IMPASSABLE: { base: '#0c0b10', dark: '#08070b', light: '#17141d' },
+/** Terrain as the radar shows it. The field itself is painted by ground.ts. */
+const RADAR_TERRAIN: Record<string, string> = {
+  SAND: '#4a4350', DEEP_SAND: '#3d3745', DUNE: '#544a54', ROCK: '#34333e', SHARD: '#8f6be0', IMPASSABLE: '#15161d',
 };
-const TERRAIN_FALLBACK: TerrainStyle = { base: '#222222', dark: '#161616', light: '#333333' };
-// Terrain that reads as RAISED — casts a soft ambient shadow onto lower neighbours,
-// and gets the grafted contour/elevation-hint pass at its edge (bakeTerrain()).
-const RAISED_TERRAIN = new Set(['ROCK', 'IMPASSABLE']);
-const CONTOUR_COLOR = '#8fe8ff'; // neutral cyan-white — passability hint, never confused with magenta corruption
-
-// Slab color (poured concrete foundation)
-const SLAB_COLOR = '#6e6e73';
+const RADAR_TERRAIN_FALLBACK = '#3a3a40';
 
 // ── Team accent palette — "Obsidian Bloom" faction shape language (§ FACTION
 // SHAPE LANGUAGE): default 1v1 is Concord (player) vs Emberhand (enemy); XP-3
@@ -69,15 +54,17 @@ const DESIGNATOR: Record<string, string> = {
 };
 function designatorFor(kind: string): string { return DESIGNATOR[kind] ?? kind.slice(0, 2).toUpperCase(); }
 
-// Selection ring color (a calm green-cyan: the old pure yellow fought with the HUD gold)
+// A calm green-cyan: pure yellow fought with the HUD gold.
 const SELECTION_COLOR = '#7df0c0';
+const ATTACK_COLOR = '#ff7a55';
+const RALLY_COLOR = '#ffd98a';
 
-// Confirmation marker color
-const CONFIRMATION_COLOR = '#7dffb0';
-
-// Placement ghost colors
-const VALID_GHOST_COLOR = 'rgba(0, 255, 0, 0.5)';
-const INVALID_GHOST_COLOR = 'rgba(255, 0, 0, 0.5)';
+/** How high aircraft ride above their shadow, game px. */
+const AIR_LIFT = 16;
+/** Vehicles that roll on tracks, and so leave them. */
+const TRACKED = new Set(['assault_tank', 'medium_tank', 'super_heavy_tank', 'harvester', 'longbow', 'howitzer', 'mcv', 'tempest', 'transport_apc']);
+const WALLS = new Set(['wall', 'gate', 'heavy_gate']);
+const NO_APRON = new Set(['wall', 'gate', 'heavy_gate', 'concrete_slab', 'wreck', 'derrick', 'relay', 'spore_tower']);
 
 type Entity = ReturnType<SimState['store']['all']>[number];
 
@@ -235,14 +222,13 @@ export function makeView(cfg: ViewConfig): View {
   let frameDtMs = 1000 / 60;
   let animationDtMs = 0;
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-  /** View-owned last heading per entity — never written to SimState. */
-  const headingById = new Map<EntityId, number>();
+  /** View-owned pose per entity: hull heading, gun heading, and where it last left a
+   *  track. Never written to SimState. */
+  interface Pose { hull: number; aim: number; trackX: number; trackY: number }
+  const poseById = new Map<EntityId, Pose>();
 
   // Use ctx as non-null after the check
   const context = ctx as CanvasRenderingContext2D;
-
-  // Create HUD (clickable C&C-style build sidebar; getHover drives button highlight)
-  const hud = makeHUD({ canvas, stage, commandKey: cfg.commandKey, simState, camera, getHover, cargoCapacity, viewerTeam: cfg.viewerTeam, isMuted: cfg.isMuted, unitCost: cfg.unitCost, powerDemandOf: cfg.powerDemandOf, playerFactionId: cfg.playerFactionId, isStorm: cfg.isStorm, refinements: cfg.refinements, units: cfg.hudUnits, structures: cfg.hudStructures, hasStructure: cfg.hasStructure, refinementBlocked: cfg.refinementBlocked });
 
   // Pre-bake the directional sprite bank once (S7-2). Units get DIRS fixed-lit
   // facings; buildings get a lit body. Animated accents are drawn live on top.
@@ -251,11 +237,16 @@ export function makeView(cfg: ViewConfig): View {
     enemy: cfg.enemyPalette ?? TEAM.enemy!,
   };
   const sprites = makeSpriteBank(teamStyles, NEUTRAL_TEAM, weapons);
-  // XP-3 faction skins: delivered faction re-renders beat plain team paint.
-  sprites.setFactionIds({
-    player: cfg.playerFactionId ?? 'concord',
-    enemy: cfg.enemyFactionId ?? 'concord',
-  });
+  // Each side wears its own faction's paint, and the two never match.
+  {
+    const own = cfg.viewerTeam ?? 'player';
+    const foe = own === 'player' ? 'enemy' : 'player';
+    const paint = paintsFor(cfg.playerFactionId, cfg.enemyFactionId);
+    sprites.setFactionIds({ [own]: paint.own, [foe]: paint.foe });
+  }
+  // Create HUD (clickable C&C-style build sidebar; getHover drives button highlight)
+  const hud = makeHUD({ canvas, stage, sprites, commandKey: cfg.commandKey, simState, camera, getHover, cargoCapacity, viewerTeam: cfg.viewerTeam, isMuted: cfg.isMuted, unitCost: cfg.unitCost, powerDemandOf: cfg.powerDemandOf, playerFactionId: cfg.playerFactionId, isStorm: cfg.isStorm, refinements: cfg.refinements, units: cfg.hudUnits, structures: cfg.hudStructures, hasStructure: cfg.hasStructure, refinementBlocked: cfg.refinementBlocked });
+
   // Best-effort: swap in any delivered real sprite sheets (docs/ART_ASSETS_SPEC.md).
   // No manifest / missing sheets → silently stays procedural. Exposed for testing.
   // Streaming: what is on the map loads first, the rest of the roster in the background.
@@ -263,10 +254,10 @@ export function makeView(cfg: ViewConfig): View {
     const present = new Set(simState.store.all().map(e => e.components.faction?.faction ?? ''));
     void sprites.loadManifest('art', sheet => present.has((sheet.split('/').pop() ?? '').split('__')[0] ?? ''));
   }
-  // Seamless ground tileset (procedural fallback per-tile). Loads async — if the
-  // terrain bake already ran off the fallback, force a rebake once the real tiles
-  // land so they don't wait for the next map reload.
-  void sprites.loadTerrain('art').then(() => { terrainBaked = null; });
+  const ground = makeGround({ simState, mapWidth, mapHeight, lowFidelity: () => stage.lowFidelity() });
+  const fogField = makeFog(mapWidth, mapHeight);
+  const fx = makeFx({ lowFidelity: () => stage.lowFidelity(), reducedMotion: () => reducedMotion.matches, onShake: addShake });
+  void ground.load('art').then(() => { fx.setExplosionSheet(ground.atlas('explosion')); });
 
   const selectionPanel = makeSelectionPanel({
     ctx: context, stage, simState, viewerTeam: cfg.viewerTeam ?? 'player', sprites,
@@ -293,8 +284,7 @@ export function makeView(cfg: ViewConfig): View {
     const c = cv.getContext('2d') as CanvasRenderingContext2D;
     for (let ty = 0; ty < mapHeight; ty++) {
       for (let tx = 0; tx < mapWidth; tx++) {
-        const style = TERRAIN[simState.grid.terrainAt({ tx, ty })] ?? TERRAIN_FALLBACK;
-        c.fillStyle = style.base;
+        c.fillStyle = RADAR_TERRAIN[simState.grid.terrainAt({ tx, ty })] ?? RADAR_TERRAIN_FALLBACK;
         c.fillRect(tx, ty, 1, 1);
       }
     }
@@ -317,15 +307,34 @@ export function makeView(cfg: ViewConfig): View {
   // this only re-skins the decorative outer backing so minimapRect() hit-testing
   // and minimapJump() stay exactly as before.
   function drawRadarFrame(x: number, y: number, w: number, h: number): void {
-    context.save();
-    hexFacetPath(context, x - 3, y - 16, w + 6, h + 19);
-    context.fillStyle = '#0a0d12';
-    context.fill();
-    context.strokeStyle = '#e8ecf2';
-    context.globalAlpha = 0.4;
-    context.lineWidth = 1;
-    context.stroke();
-    context.restore();
+    const l = x - 4, r = x + w + 4, top = y - 21, cut = 9;
+    context.beginPath();
+    context.moveTo(l + cut, top); context.lineTo(r - cut, top); context.lineTo(r, top + cut);
+    context.lineTo(r, y + h + 4); context.lineTo(l, y + h + 4); context.lineTo(l, top + cut);
+    context.closePath();
+    context.fillStyle = '#111821'; context.fill();
+    context.strokeStyle = 'rgba(170,200,225,0.5)'; context.lineWidth = 1.2; context.stroke();
+    context.fillStyle = 'rgba(255,255,255,0.1)'; context.fillRect(l + cut, top + 1, r - l - cut * 2, 1);
+  }
+
+  function radarTitle(x: number, y: number): void {
+    context.fillStyle = INK.text; context.font = font(13, 700); context.textAlign = 'left';
+    context.textBaseline = 'alphabetic';
+    context.fillText('RADAR', x + 6, y - 6);
+  }
+  // Snow for a radar that is not there yet. Wider than the dish, so it can be shifted.
+  let staticNoise: HTMLCanvasElement | null = null;
+  function radarStatic(): HTMLCanvasElement {
+    if (staticNoise) return staticNoise;
+    staticNoise = document.createElement('canvas');
+    staticNoise.width = 248; staticNoise.height = 168;
+    const c = staticNoise.getContext('2d') as CanvasRenderingContext2D;
+    c.fillStyle = '#06080c'; c.fillRect(0, 0, 248, 168);
+    for (let i = 0; i < 2600; i++) {
+      c.fillStyle = `rgba(120,160,185,${(Math.random() * 0.16).toFixed(3)})`;
+      c.fillRect(Math.random() * 248, Math.random() * 168, 2, 1);
+    }
+    return staticNoise;
   }
 
   function drawMinimap(): void {
@@ -334,24 +343,21 @@ export function makeView(cfg: ViewConfig): View {
     if (!viewerHasRadar()) {
       // No radar → static-dark panel (classic C&C: the map is a reward for tech).
       drawRadarFrame(x, y, w, h);
-      context.fillStyle = '#8fb7c9'; context.font = '11px monospace'; context.textAlign = 'left';
-      context.textBaseline = 'alphabetic';
-      context.fillText('RADAR', x, y - 5);
-      context.fillStyle = '#05070a';
-      context.fillRect(x, y, w, h);
-      context.fillStyle = '#4a5a68'; context.font = 'bold 11px monospace';
-      context.fillText('NO RADAR', x + w / 2 - 28, y + h / 2 - 2);
-      context.font = '10px monospace';
-      context.fillText('build one (J, T2)', x + w / 2 - 44, y + h / 2 + 12);
+      radarTitle(x, y);
+      context.drawImage(radarStatic(), Math.floor(animTick / 5) % 3 * 40, 0, 168, 168, x, y, w, h);
+      context.textAlign = 'center';
+      context.fillStyle = INK.soft; context.font = font(16, 700);
+      context.fillText('NO SIGNAL', x + w / 2, y + h / 2 - 2);
+      context.fillStyle = INK.dim; context.font = font(12, 500);
+      context.fillText('Build a Radar (J, tier 2)', x + w / 2, y + h / 2 + 14);
+      context.textAlign = 'left';
       return;
     }
     const fog = getFog?.();
 
     // Frame + backing.
     drawRadarFrame(x, y, w, h);
-    context.fillStyle = '#8fb7c9'; context.font = '11px monospace'; context.textAlign = 'left';
-    context.textBaseline = 'alphabetic';
-    context.fillText('RADAR', x, y - 5);
+    radarTitle(x, y);
 
     // Terrain (nearest-neighbour scale so tiles stay crisp).
     const smooth = context.imageSmoothingEnabled;
@@ -361,23 +367,32 @@ export function makeView(cfg: ViewConfig): View {
 
     // Fog: the same per-tile layer the field uses (hard-edged here so tiles read).
     if (fog) {
-      const layer = fogLayer(fog);
+      const layer = fogField.radar();
       const was = context.imageSmoothingEnabled;
       context.imageSmoothingEnabled = false;
       context.drawImage(layer, x, y, w, h);
       context.imageSmoothingEnabled = was;
     }
 
-    // Entity blips (skip anything the player can't see).
-    for (const e of simState.store.all()) {
-      const pos = e.components.position;
-      if (!pos || !seenByViewer(e, fog)) continue; // fog AND cloak: a blip must not out a scout
+    // Entity blips, in the colours the armies actually wear.
+    for (const e of visible) {
+      const pos = e.components.position!;
+      if (e.components.projectile) continue;
       const team = e.components.faction?.team;
       const isBldg = !!e.components.building;
-      context.fillStyle = team === 'player' ? '#5fd0ff' : team === 'enemy' ? '#ff5a4a' : '#d8d8d8';
+      context.fillStyle = team === 'player' || team === 'enemy' ? blipColor[team] : '#d8d8d8';
       const bx = x + (pos.wx / worldW) * w, by = y + (pos.wy / worldH) * h;
-      const s = isBldg ? 3 : 2;
+      const s = isBldg ? 4 : 2.5;
       context.fillRect(bx - s / 2, by - s / 2, s, s);
+    }
+    // The sweep: a slow bright line, so a working radar looks like one.
+    if (!reducedMotion.matches) {
+      const at = (animTick % 260) / 260;
+      const sweep = context.createLinearGradient(x, y + at * h - 26, x, y + at * h);
+      sweep.addColorStop(0, 'rgba(110,235,255,0)'); sweep.addColorStop(1, 'rgba(110,235,255,0.16)');
+      context.save(); context.beginPath(); context.rect(x, y, w, h); context.clip();
+      context.fillStyle = sweep; context.fillRect(x, y + at * h - 26, w, 26);
+      context.restore();
     }
 
     // Objective marker: the enemy base you must destroy (always shown — it's the goal).
@@ -402,7 +417,6 @@ export function makeView(cfg: ViewConfig): View {
     }
 
     // Viewport rectangle (where the main camera is looking). Width scales with zoom.
-    if (particles.length > 512) particles.splice(0, particles.length - 512);
     const WPP = TILE_SUBUNITS / TILE_SIZE_PX;
     const vx = x + (camera.x / worldW) * w;
     const vy = y + (camera.y / worldH) * h;
@@ -413,7 +427,7 @@ export function makeView(cfg: ViewConfig): View {
     const vx1 = Math.min(x + w, vx + vw), vy1 = Math.min(y + h, vy + vh);
     context.strokeStyle = '#ffffff'; context.lineWidth = 1;
     if (vx1 > vx0 && vy1 > vy0) context.strokeRect(vx0, vy0, vx1 - vx0, vy1 - vy0);
-    context.strokeStyle = '#00e5ff'; context.strokeRect(x - 0.5, y - 0.5, w + 1, h + 1);
+    context.strokeStyle = 'rgba(95,227,255,0.6)'; context.strokeRect(x - 0.5, y - 0.5, w + 1, h + 1);
   }
 
   // Off-screen pointer to the objective (enemy base) — a red chevron at the screen
@@ -427,8 +441,11 @@ export function makeView(cfg: ViewConfig): View {
     if (onScreen) return; // you can see the base — no arrow needed
     const cxp = W / 2, cyp = H / 2;
     const ang = Math.atan2(s.sy - cyp, s.sx - cxp);
-    const px = Math.max(44, Math.min(W - 220, s.sx)); // keep clear of the right HUD
-    const py = Math.max(44, Math.min(H - 44, s.sy));
+    const px = Math.max(44, Math.min(hud.panelRect().x - 46, s.sx)); // the label must clear the sidebar too
+    let py = Math.max(44, Math.min(H - 44, s.sy));
+    const goals = onboarding?.objectivesBox(), radar = minimapRect();
+    if (goals && px > goals.x - 46 && px < goals.x + goals.w + 46) py = Math.max(py, goals.y + goals.h + 20);
+    if (px < radar.x + radar.w + 50) py = Math.min(py, radar.y - 56);
     context.save();
     context.translate(px, py);
     context.rotate(ang);
@@ -436,7 +453,7 @@ export function makeView(cfg: ViewConfig): View {
     context.beginPath(); context.moveTo(13, 0); context.lineTo(-9, -10); context.lineTo(-9, 10); context.closePath(); context.fill();
     context.strokeStyle = '#ffd34d'; context.lineWidth = 1.5; context.stroke();
     context.restore();
-    context.fillStyle = '#ffd34d'; context.font = 'bold 11px monospace'; context.textAlign = 'center'; context.textBaseline = 'top';
+    context.fillStyle = INK.gold; context.font = font(13, 700); context.textAlign = 'center'; context.textBaseline = 'top';
     context.fillText('ENEMY BASE', px, py + 12);
     context.textBaseline = 'alphabetic';
   }
@@ -523,7 +540,6 @@ export function makeView(cfg: ViewConfig): View {
     if (camera.zoom < floor) Object.assign(camera, { x: camera.x, y: camera.y, zoom: floor });
   }
   function clampCamera(): void {
-    if (particles.length > 512) particles.splice(0, particles.length - 512);
     applyZoomFloor();
     const WPP = TILE_SUBUNITS / TILE_SIZE_PX;
     const visW = (stage.w * WPP) / camera.zoom, visH = (stage.h * WPP) / camera.zoom;
@@ -565,84 +581,109 @@ export function makeView(cfg: ViewConfig): View {
     return { x: 0, y: top, w: Math.max(0, p.x), h: Math.max(0, stage.h - top) };
   }
 
-  // ── Combat FX (view-only juice) ─────────────────────────────────────────────
-  // Muzzle flashes when a unit fires and explosions when one dies. Detected by
-  // diffing sim state frame-to-frame (no sim/contract changes). The view MAY use
-  // wall-clock + randomness (the sim may not) — particles live here, not in sim.
-  interface Particle {
-    wx: number; wy: number; vx: number; vy: number;
-    life: number; max: number; size: number; kind: 'flash' | 'debris' | 'ring' | 'beam' | 'spark' | 'smoke';
-    hue: string;
-    bx?: number; by?: number; // beam endpoint (world), for 'beam' tracers
+  // ── What this viewer sees, gathered once per frame ──────────────────────────
+  // Every overlay needs the same list, and store.all() copies the whole army each call.
+  const visible: Entity[] = [];
+  const layerOf = (e: Entity): number => (e.components.building ? 0 : e.components.movement?.flying ? 2 : 1);
+  function gatherVisible(): void {
+    visible.length = 0;
+    const fog = getFog?.();
+    for (const e of simState.store.all()) if (seenByViewer(e, fog)) visible.push(e);
+    // Structures, then ground troops, then aircraft; within each, nearer the bottom last.
+    visible.sort((a, b) => layerOf(a) - layerOf(b)
+      || a.components.position!.wy - b.components.position!.wy || a.id - b.id);
   }
-  const particles: Particle[] = [];
-  const prevAlive = new Map<EntityId, { wx: number; wy: number; team: string; big: boolean }>();
+  const blipColor = (() => {
+    const hue = { player: '#62b6ff', enemy: '#ff5a4a', shardborn: '#4fe0b0' } as const;
+    const paint = paintsFor(cfg.playerFactionId, cfg.enemyFactionId);
+    const own = cfg.viewerTeam ?? 'player';
+    return own === 'player' ? { player: hue[paint.own], enemy: hue[paint.foe] } : { player: hue[paint.foe], enemy: hue[paint.own] };
+  })();
+
+  // ── Battle effects ──────────────────────────────────────────────────────────
+  // Shots, hits, deaths and new buildings are found by comparing one sim tick with the
+  // last; fx.ts turns them into light and smoke. Nothing here writes to the sim.
+  interface LastSeen { wx: number; wy: number; team: string; kind: string; big: boolean; air: boolean; hull: number;
+    /** Set for a shell in flight: what it was, and where it was going. */
+    shell: string | null; tx: number; ty: number }
+  const lastSeen = new Map<EntityId, LastSeen>();
   const prevCooldown = new Map<EntityId, number>();
   const firingUntil = new Map<EntityId, number>();     // render-frame deadline for the §0.6 fire strip
   const prevHp = new Map<EntityId, number>();          // player damage → under-attack alerts
   const prevHarvest = new Map<EntityId, string>();     // DOCK→SEEK transition → deposit chime
+  const unfinished = new Set<EntityId>();
+  /** Where each shell left the barrel, for the height of its arc. */
+  const shellFrom = new Map<EntityId, { wx: number; wy: number }>();
   let fxSeeded = false;
 
-  // Screen shake: only for structures dying on screen, and only a little. A common
+  /** Burnt-out vehicles. They smoke, then sink into the ground. */
+  interface Hulk { kind: string; team: string; wx: number; wy: number; hull: number; life: number }
+  const hulks: Hulk[] = [];
+  const HULK_TICKS = 60 * 16;
+  /** Ruins that keep smoking after the building is gone. */
+  const embers: { wx: number; wy: number; spread: number; life: number }[] = [];
+
+  // Screen shake: only for heavy things dying on screen, and only a little. A common
   // event that shook would be noise; respects reduced-motion and the player's setting.
   let shake = 0;
   function addShake(amount: number, wx: number, wy: number): void {
     if (reducedMotion.matches || cfg.getPrefs?.().screenShake === false) return;
     const p = worldToScreen({ wx, wy }, camera);
     if (p.sx < 0 || p.sy < 0 || p.sx > stage.w || p.sy > stage.h) return;
-    shake = Math.min(7, shake + amount);
+    shake = Math.min(8, shake + amount);
   }
 
-  function spawnExplosion(wx: number, wy: number, big: boolean): void {
-    if (big) addShake(5, wx, wy);
-    const n = reducedMotion.matches ? 5 : big ? 22 : 12;
-    particles.push({ wx, wy, vx: 0, vy: 0, life: 9, max: 9, size: big ? 23 : 12, kind: 'flash', hue: '#fff0ba' });
-    for (let i = 0; i < (big ? 5 : 3); i++) {
-      particles.push({ wx, wy, vx: (i - 2) * 0.35, vy: -0.7 - i * 0.12,
-        life: 40 + i * 5, max: 40 + i * 5, size: big ? 13 : 7, kind: 'smoke', hue: '#44404b' });
+  const footprintOf = new Map(structures.map(s => [s.id, s.footprint.w]));
+  const HEROES = new Set(['warden', 'vane', 'ghostwalker']);
+  const spriteWidth = (kind: string, big: boolean): number =>
+    big ? (footprintOf.get(kind) ?? 1) * TILE_SIZE_PX * 1.15 : ON_FOOT.has(kind) ? 20 : kind === 'super_heavy_tank' ? 48 : 36;
+
+  function onDeath(info: LastSeen): void {
+    if (info.shell) {
+      const type = weapons.weapons[info.shell]?.type;
+      const kind: ImpactKind = type === 'SIEGE' ? 'siege' : 'shell';
+      fx.impact(kind, info.tx, info.ty);
+      ground.scar(kind === 'siege' ? 'crater' : 'scorch', info.tx, info.ty, kind === 'siege' ? 46 : 22, Math.random() * 6.28, kind === 'siege' ? 0.75 : 0.4);
+      audio?.explosion(false);
+      return;
     }
-    particles.push({ wx, wy, vx: 0, vy: 0, life: big ? 26 : 16, max: big ? 26 : 16, size: big ? 30 : 17, kind: 'ring', hue: '#ffd36b' });
-    for (let i = 0; i < n; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const sp = (big ? 3.2 : 2.1) * (0.4 + Math.random());
-      particles.push({
-        wx, wy, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
-        life: 14 + Math.random() * 16, max: 30, size: (big ? 4 : 3) * (0.6 + Math.random()),
-        kind: 'debris', hue: Math.random() < 0.5 ? '#ff8a3d' : (Math.random() < 0.5 ? '#ffd36b' : '#7a6650'),
-      });
+    const size = spriteWidth(info.kind, info.big);
+    const kind: DeathKind = info.big ? 'building' : info.air ? 'aircraft' : HEROES.has(info.kind) ? 'hero' : ON_FOOT.has(info.kind) ? 'infantry' : 'vehicle';
+    fx.destroy(kind, info.wx, info.wy, size, info.air ? AIR_LIFT : 0);
+    audio?.explosion(info.big);
+    const turn = Math.random() * 6.28;
+    if (kind === 'building') {
+      ground.scar('scorch', info.wx, info.wy, size * 2, 0, 0.9);
+      ground.scar('rubble', info.wx, info.wy, size * 1.25, turn, 1);
+      if (!WALLS.has(info.kind)) embers.push({ wx: info.wx, wy: info.wy, spread: size * 0.3, life: 60 * 9 });
+    } else if (kind === 'infantry' || kind === 'hero') {
+      ground.scar('scorch', info.wx, info.wy, 16, 0, 0.3);
+    } else {
+      ground.scar('scorch', info.wx, info.wy, size * 1.7, 0, 0.8);
+      ground.scar('scrap', info.wx, info.wy, size * 1.2, turn, 0.85);
+      if (!info.air) {
+        hulks.push({ kind: info.kind, team: info.team, wx: info.wx, wy: info.wy, hull: info.hull, life: HULK_TICKS });
+        if (hulks.length > 26) hulks.shift();
+      }
     }
-  }
-  function spawnMuzzle(wx: number, wy: number, ang: number, rocket: boolean): void {
-    const sp = rocket ? 2.6 : 3.4;
-    particles.push({
-      wx, wy, vx: Math.cos(ang) * sp * 0.3, vy: Math.sin(ang) * sp * 0.3,
-      life: rocket ? 9 : 5, max: rocket ? 9 : 5, size: rocket ? 6 : 5, kind: 'flash',
-      hue: rocket ? '#ffce54' : '#fff2b0',
-    });
-    for (let i = 0; i < (rocket ? 5 : 3); i++) {
-      const j = ang + (Math.random() - 0.5) * 0.7;
-      particles.push({
-        wx, wy, vx: Math.cos(j) * sp, vy: Math.sin(j) * sp,
-        life: 5 + Math.random() * 6, max: 11, size: 1.6 + Math.random() * 1.6, kind: 'debris',
-        hue: '#ffb04a',
-      });
-    }
-  }
-  // A brief tracer streak from the muzzle to the target (sells "firing").
-  function spawnTracer(x1: number, y1: number, x2: number, y2: number, hue: string): void {
-    particles.push({ wx: x1, wy: y1, vx: 0, vy: 0, bx: x2, by: y2, life: 4, max: 4, size: 1.6, kind: 'beam', hue });
-  }
-  // Purple Shard flecks kicked up while a harvester is mining ("harvesting").
-  function spawnHarvestSpark(wx: number, wy: number): void {
-    particles.push({
-      wx, wy, vx: (Math.random() - 0.5) * 0.7, vy: -1.2 * (0.5 + Math.random()),
-      life: 12 + Math.random() * 12, max: 24, size: 1.6 + Math.random() * 1.8, kind: 'spark',
-      hue: Math.random() < 0.5 ? '#c9a6ff' : '#e6d4ff',
-    });
   }
 
-  // Diff sim state each tick: find deaths (id gone) → explosion; find shots
-  // (cooldown jumped back up) → muzzle flash at the barrel toward the target.
+  function onShot(e: Entity, pos: WorldPos): void {
+    const combat = e.components.combat!;
+    const kind = e.components.faction?.faction ?? '', team = e.components.faction?.team ?? 'neutral';
+    const weapon = combat.weaponId ? weapons.weapons[combat.weaponId] : undefined;
+    const victim = combat.targetId != null ? simState.store.get(combat.targetId) : undefined;
+    const at = victim?.components.position ?? null;
+    const pose = poseById.get(e.id);
+    const angle = at ? Math.atan2(at.wy - pos.wy, at.wx - pos.wx) : pose?.aim ?? -Math.PI / 2;
+    // Point the gun where the shot goes: the flash must come out of the barrel.
+    if (pose) { pose.aim = angle; if (!sprites.hasTurret(kind, team)) pose.hull = angle; }
+    const reach = (sprites.muzzleReach(kind, team) * TILE_SUBUNITS) / TILE_SIZE_PX;
+    fx.fire(shotStyle(combat.weaponId, weapon?.type), pos.wx + Math.cos(angle) * reach, pos.wy + Math.sin(angle) * reach, angle, at,
+      e.components.movement?.flying ? AIR_LIFT : 0, victim?.components.movement?.flying ? AIR_LIFT : 0);
+    audio?.shot(weapon?.type === 'ROCKET');
+  }
+
   function detectCombatFx(): void {
     const viewer = cfg.viewerTeam ?? 'player';
     const fog = getFog?.();
@@ -654,35 +695,34 @@ export function makeView(cfg: ViewConfig): View {
       const t = worldToTile({ wx, wy });
       return fog.visible.has(`${t.tx},${t.ty}`);
     };
-    const alive = new Set<EntityId>();
     for (const e of simState.store.all()) {
-      alive.add(e.id);
       const pos = e.components.position;
       if (!pos) continue;
       const team = e.components.faction?.team ?? 'neutral';
       const big = !!e.components.building;
-      prevAlive.set(e.id, { wx: pos.wx, wy: pos.wy, team, big });
+      const proj = e.components.projectile;
+      const seen = lastSeen.get(e.id);
+      const hull = poseById.get(e.id)?.hull ?? -Math.PI / 2;
+      if (seen) { seen.wx = pos.wx; seen.wy = pos.wy; seen.team = team; seen.hull = hull; }
+      else {
+        lastSeen.set(e.id, { wx: pos.wx, wy: pos.wy, team, kind: e.components.faction?.faction ?? '', big, air: !!e.components.movement?.flying, hull,
+          shell: proj?.weaponId ?? null, tx: proj?.target.wx ?? 0, ty: proj?.target.wy ?? 0 });
+        if (proj) shellFrom.set(e.id, { wx: pos.wx, wy: pos.wy });
+      }
+      if (big) {
+        const done = (e.components.building?.buildProgress ?? 100) >= 100;
+        if (!done) unfinished.add(e.id);
+        else if (unfinished.delete(e.id) && inSight(team, pos.wx, pos.wy)) fx.settle(pos.wx, pos.wy, spriteWidth(e.components.faction?.faction ?? '', true));
+      }
 
-      // Muzzle: cooldown rose since last tick ⇒ this unit just fired.
+      // A cooldown that rose since the last tick means this one just fired.
       const cd = e.components.combat?.cooldownRemaining ?? 0;
       const prev = prevCooldown.get(e.id) ?? 0;
       if (fxSeeded && cd > prev + 0.001 && e.components.combat) {
         firingUntil.set(e.id, animTick + 24); // ~0.4s window for the fire-strip pose
+        if (inSight(team, pos.wx, pos.wy)) onShot(e, pos);
       }
-      if (fxSeeded && cd > prev + 0.001 && e.components.combat && inSight(team, pos.wx, pos.wy)) {
-        const rocket = e.components.combat.weaponId
-          ? weapons?.weapons[e.components.combat.weaponId]?.type === 'ROCKET' : false;
-        const ang = facingAngle(e, pos);
-        const muzWx = pos.wx + Math.cos(ang) * TILE_SUBUNITS * 0.35;
-        const muzWy = pos.wy + Math.sin(ang) * TILE_SUBUNITS * 0.35;
-        spawnMuzzle(muzWx, muzWy, ang, rocket);
-        audio?.shot(rocket);
-        // Tracer to the target so a shot reads clearly.
-        const tgtId = e.components.combat.targetId;
-        const tp = tgtId != null ? simState.store.get(tgtId)?.components.position : null;
-        if (tp) spawnTracer(muzWx, muzWy, tp.wx, tp.wy, rocket ? '#ffce54' : '#fff2b0');
-      }
-      // ── Audio-readability cues (schema's cue set, finally implemented) ──────
+      // ── Audio-readability cues ───────────────────────────────────────────────
       if (fxSeeded && team === viewer) {
         // A brand-new player unit (not seeded at boot) ⇒ training complete.
         if (!prevCooldown.has(e.id) && !big && (e.components.combat || e.components.harvest)) audio?.trainReady();
@@ -694,12 +734,9 @@ export function makeView(cfg: ViewConfig): View {
             if (e.components.faction?.faction === 'harvester') audio?.harvesterUnderAttack();
             else if (big) audio?.baseUnderAttack();
             // Radar ping where it happened (one per ~6 tiles; refreshed while it continues).
-            const p = e.components.position;
-            if (p) {
-              const near = attackPings.find(q => Math.hypot(q.wx - p.wx, q.wy - p.wy) < TILE_SUBUNITS * 6);
-              if (near) near.until = animTick + PING_FRAMES;
-              else attackPings.push({ wx: p.wx, wy: p.wy, until: animTick + PING_FRAMES });
-            }
+            const near = attackPings.find(q => Math.hypot(q.wx - pos.wx, q.wy - pos.wy) < TILE_SUBUNITS * 6);
+            if (near) near.until = animTick + PING_FRAMES;
+            else attackPings.push({ wx: pos.wx, wy: pos.wy, until: animTick + PING_FRAMES });
           }
           prevHp.set(e.id, hp);
         }
@@ -710,186 +747,67 @@ export function makeView(cfg: ViewConfig): View {
           prevHarvest.set(e.id, hs);
         }
       }
-      // Harvesting: kick up Shard flecks while a harvester is actively mining.
-      if (fxSeeded && e.components.harvest?.state === 'HARVEST' && inSight(team, pos.wx, pos.wy) && Math.random() < 0.4) {
-        spawnHarvestSpark(pos.wx + (Math.random() - 0.5) * TILE_SUBUNITS * 0.5, pos.wy + (Math.random() - 0.5) * TILE_SUBUNITS * 0.3);
+      if (fxSeeded && e.components.harvest?.state === 'HARVEST' && inSight(team, pos.wx, pos.wy) && Math.random() < 0.55) {
+        fx.shards(pos.wx + (Math.random() - 0.5) * TILE_SUBUNITS * 0.7, pos.wy + (Math.random() - 0.5) * TILE_SUBUNITS * 0.5);
       }
       prevCooldown.set(e.id, cd);
     }
-    // Deaths: anything we saw last tick that's gone now.
-    if (fxSeeded) {
-      for (const [id, info] of prevAlive) {
-        if (!alive.has(id) && inSight(info.team, info.wx, info.wy)) { spawnExplosion(info.wx, info.wy, info.big); spawnDecal(info.wx, info.wy, info.big); audio?.explosion(info.big); }
-      }
+    // Gone since last tick: dead, or a shell that landed.
+    for (const [id, info] of lastSeen) {
+      if (simState.store.get(id)) continue;
+      if (fxSeeded && inSight(info.team, info.shell ? info.tx : info.wx, info.shell ? info.ty : info.wy)) onDeath(info);
+      lastSeen.delete(id); prevCooldown.delete(id); prevHp.delete(id); prevHarvest.delete(id); firingUntil.delete(id);
+      poseById.delete(id); shellFrom.delete(id); unfinished.delete(id);
     }
-    for (const id of prevAlive.keys()) if (!alive.has(id)) { prevAlive.delete(id); prevCooldown.delete(id); prevHp.delete(id); prevHarvest.delete(id); firingUntil.delete(id); }
     fxSeeded = true;
   }
 
-  // ── Death decals (FG-1 "death feel"): scorch + wreck marks that persist and
-  // fade where things died, drawn UNDER entities. View-only; frame-based life.
-  interface Decal { wx: number; wy: number; big: boolean; life: number; max: number;
-    chunks: { dx: number; dy: number; w: number; h: number; hue: string }[] }
-  const decals: Decal[] = [];
-  function spawnDecal(wx: number, wy: number, big: boolean): void {
-    const chunks = [];
-    const n = big ? 7 : 3;
-    for (let i = 0; i < n; i++) {
-      chunks.push({
-        dx: (Math.random() - 0.5) * (big ? 22 : 10),
-        dy: (Math.random() - 0.5) * (big ? 18 : 8),
-        w: 2 + Math.random() * (big ? 6 : 3),
-        h: 2 + Math.random() * (big ? 5 : 3),
-        hue: Math.random() < 0.5 ? '#3a332c' : '#57493a',
-      });
+  /** Wrecks and ruins age on the animation clock, so they stop with the game. */
+  function stepRemains(ticks: number): void {
+    for (let i = hulks.length - 1; i >= 0; i--) {
+      const h = hulks[i]!;
+      h.life -= ticks;
+      if (h.life <= 0) { hulks.splice(i, 1); continue; }
+      const heat = h.life / HULK_TICKS;
+      if (heat > 0.35 && Math.random() < ticks * 0.075 * heat) fx.smoulder(h.wx, h.wy, 7, heat > 0.62);
     }
-    const max = big ? 1400 : 700; // frames (~23s / ~12s at 60fps)
-    decals.push({ wx, wy, big, life: max, max, chunks });
-    if (decals.length > 60) decals.shift(); // cap
-  }
-  function stepDecals(tickAmt: number): void {
-    for (let i = decals.length - 1; i >= 0; i--) {
-      const d = decals[i]!;
-      d.life -= tickAmt;
-      if (d.life <= 0) decals.splice(i, 1);
+    for (let i = embers.length - 1; i >= 0; i--) {
+      const m = embers[i]!;
+      m.life -= ticks;
+      if (m.life <= 0) embers.splice(i, 1);
+      else if (Math.random() < ticks * 0.11) fx.smoulder(m.wx, m.wy, m.spread, m.life > 200);
     }
   }
-  function drawDecals(): void {
-    for (const d of decals) {
-      const p = worldToScreen({ wx: d.wx, wy: d.wy }, camera);
-      const a = Math.min(0.55, (d.life / d.max) * 0.7);
-      const r = (d.big ? 16 : 8) * camera.zoom;
-      context.save();
-      context.globalAlpha = a;
-      // Prefer scorched terrain stamps when loaded; fall back to procedural ellipse.
-      const stamp = sprites.getNamedTerrainTile(d.big ? 'scorched' : 'scorched_2')
-        ?? sprites.getNamedTerrainTile('scorched');
-      if (stamp) {
-        const sz = r * 2.4;
-        context.drawImage(stamp, p.sx - sz / 2, p.sy - sz * 0.35, sz, sz * 0.7);
-      } else {
-        context.fillStyle = '#14100c';
-        context.beginPath();
-        context.ellipse(p.sx, p.sy, r, r * 0.7, 0, 0, Math.PI * 2);
-        context.fill();
-      }
-      for (const c of d.chunks) {
-        context.fillStyle = c.hue;
-        context.fillRect(p.sx + c.dx * camera.zoom, p.sy + c.dy * camera.zoom, c.w * camera.zoom, c.h * camera.zoom);
-      }
-      context.restore();
-    }
-  }
-
-  function stepParticles(tickAmt: number): void {
-    if (particles.length > 512) particles.splice(0, particles.length - 512);
-    const WPP = TILE_SUBUNITS / TILE_SIZE_PX;
-    const damp = Math.pow(0.9, tickAmt);
-    for (let i = particles.length - 1; i >= 0; i--) {
-      const p = particles[i];
-      if (!p) continue;
-      p.wx += dampedTravel(p.vx, tickAmt) * WPP;
-      p.wy += dampedTravel(p.vy, tickAmt) * WPP;
-      p.vx *= damp; p.vy *= damp;
-      p.life -= tickAmt;
-      if (p.life <= 0) particles.splice(i, 1);
-    }
-  }
-
-  // Pre-rendered glows: one radial per colour. Building a gradient per particle per
-  // frame was the costliest thing in a big fight, and this also reads brighter.
-  const glowSprites = new Map<string, HTMLCanvasElement>();
-  function glowSprite(hue: string): HTMLCanvasElement {
-    let cv = glowSprites.get(hue);
-    if (!cv) {
-      cv = document.createElement('canvas');
-      cv.width = cv.height = 64;
-      const c = cv.getContext('2d') as CanvasRenderingContext2D;
-      const g = c.createRadialGradient(32, 32, 0, 32, 32, 32);
-      g.addColorStop(0, '#fff9df');
-      g.addColorStop(0.35, hue);
-      g.addColorStop(1, 'rgba(255,140,50,0)');
-      c.fillStyle = g;
-      c.fillRect(0, 0, 64, 64);
-      glowSprites.set(hue, cv);
-    }
-    return cv;
-  }
-
-  function drawParticles(): void {
-    for (const p of particles) {
-      const s = worldToScreen({ wx: p.wx, wy: p.wy }, camera);
-      if (p.kind !== 'beam' && (s.sx < -80 || s.sy < -80 || s.sx > stage.w + 80 || s.sy > stage.h + 80)) continue;
-      const t = Math.max(0, p.life / p.max);
-      // Light adds up; smoke and debris occlude.
-      context.globalCompositeOperation = p.kind === 'flash' || p.kind === 'beam' || p.kind === 'spark' ? 'lighter' : 'source-over';
-      context.globalAlpha = p.kind === 'ring' ? t * 0.6 : (p.kind === 'beam' ? t * 0.85 : t);
-      if (p.kind === 'ring') {
-        context.strokeStyle = p.hue;
-        context.lineWidth = 2.5;
-        context.beginPath();
-        context.arc(s.sx, s.sy, (p.size * (1 - t * t) + 3) * camera.zoom, 0, Math.PI * 2);
-        context.stroke();
-      } else if (p.kind === 'smoke') {
-        context.globalAlpha = Math.sin(Math.PI * (1 - t)) * 0.3;
-        context.fillStyle = p.hue;
-        context.beginPath();
-        context.ellipse(s.sx, s.sy, p.size * (1.3 - t) * camera.zoom, p.size * (1 - t * 0.6) * camera.zoom, 0, 0, Math.PI * 2);
-        context.fill();
-      } else if (p.kind === 'flash') {
-        const radius = p.size * (0.6 + t * 0.6) * camera.zoom;
-        context.drawImage(glowSprite(p.hue), s.sx - radius, s.sy - radius, radius * 2, radius * 2);
-      } else if (p.kind === 'beam') {
-        // Tracer line muzzle → target.
-        const e = worldToScreen({ wx: p.bx ?? p.wx, wy: p.by ?? p.wy }, camera);
-        context.strokeStyle = p.hue;
-        context.beginPath(); context.moveTo(s.sx, s.sy); context.lineTo(e.sx, e.sy);
-        context.lineWidth = p.size * 2.6 * camera.zoom;
-        const beamAlpha = context.globalAlpha;
-        context.globalAlpha = beamAlpha * 0.28;
-        context.stroke(); // soft outer glow
-        context.globalAlpha = beamAlpha;
-        context.lineWidth = p.size * camera.zoom;
-        context.stroke();
-      } else if (p.kind === 'spark') {
-        context.fillStyle = p.hue;
-        context.beginPath(); context.arc(s.sx, s.sy, p.size * (0.5 + t * 0.6), 0, Math.PI * 2); context.fill();
-      } else {
-        context.fillStyle = p.hue;
-        context.fillRect(s.sx - p.size / 2, s.sy - p.size / 2, p.size, p.size);
-      }
+  function drawHulks(): void {
+    for (const h of hulks) {
+      const p = worldToScreen(h, camera);
+      if (p.sx < -80 || p.sy < -80 || p.sx > stage.w + 80 || p.sy > stage.h + 80) continue;
+      context.globalAlpha = Math.min(1, h.life / 240);
+      sprites.drawHulk(context, h.kind, h.team, h.hull, p.sx, p.sy, camera.zoom);
     }
     context.globalAlpha = 1;
-    context.globalCompositeOperation = 'source-over';
   }
 
-  // Draw selection rings around selected entities
-  // Veterancy chevrons (FG-5): gold marks above ranked units; cyan halo = the hero.
+  const onScreen = (sx: number, sy: number, pad: number): boolean => sx > -pad && sy > -pad && sx < stage.w + pad && sy < stage.h + pad;
+  const liftOf = (e: Entity): number => (e.components.movement?.flying ? AIR_LIFT * camera.zoom : 0);
+
+  // Veterancy chevrons (FG-5): gold marks above ranked units; the hero stands in a halo.
   function drawRankChevrons() {
-    const fog = getFog?.();
-    for (const e of simState.store.all()) {
-      const pos = e.components.position;
-      if (!pos) continue;
-      const isHero = e.components.faction?.faction === 'warden';
+    const z = camera.zoom;
+    for (const e of visible) {
       const rank = e.components.experience?.rank ?? 0;
-      if (!isHero && rank <= 0) continue;
-      if (!seenByViewer(e, fog)) continue;
-      const p = worldToScreen(interpolated(e, pos), camera);
-      if (isHero) {
-        context.strokeStyle = 'rgba(0,229,255,0.65)';
-        context.lineWidth = 1.5;
+      if (rank <= 0) continue;
+      const p = worldToScreen(interpolated(e, e.components.position!), camera);
+      if (!onScreen(p.sx, p.sy, 40)) continue;
+      const x = p.sx + 11 * z;
+      context.lineJoin = 'round';
+      for (const [ink, width] of [['rgba(20,12,4,0.85)', 3.6], ['#ffd76a', 1.7]] as const) {
+        context.strokeStyle = ink; context.lineWidth = width * z;
         context.beginPath();
-        context.arc(p.sx, p.sy, 14 * camera.zoom, 0, Math.PI * 2);
-        context.stroke();
-      }
-      context.strokeStyle = '#ffd34d';
-      context.lineWidth = 2 * camera.zoom;
-      for (let r = 0; r < rank; r++) {
-        const y = p.sy - (16 + r * 5) * camera.zoom;
-        context.beginPath();
-        context.moveTo(p.sx - 4 * camera.zoom, y);
-        context.lineTo(p.sx, y - 3 * camera.zoom);
-        context.lineTo(p.sx + 4 * camera.zoom, y);
+        for (let r = 0; r < rank; r++) {
+          const y = p.sy - liftOf(e) - (9 + r * 4) * z;
+          context.moveTo(x - 3.6 * z, y); context.lineTo(x, y - 2.6 * z); context.lineTo(x + 3.6 * z, y);
+        }
         context.stroke();
       }
     }
@@ -901,14 +819,11 @@ export function makeView(cfg: ViewConfig): View {
   function drawTeamShapeMarkers() {
     if (!cfg.getTeamShapes?.()) return;
     const viewer = cfg.viewerTeam ?? 'player';
-    const fog = getFog?.();
-    for (const e of simState.store.all()) {
-      const pos = e.components.position;
+    for (const e of visible) {
       const team = e.components.faction?.team;
-      if (!pos || !team || e.components.building) continue;
+      if (!team || e.components.building) continue;
       if ((e.components.health?.hp ?? 1) <= 0) continue;
-      if (!seenByViewer(e, fog)) continue;
-      const p = worldToScreen(interpolated(e, pos), camera);
+      const p = worldToScreen(interpolated(e, e.components.position!), camera);
       const r = 3.5 * camera.zoom;
       const y = p.sy - 11 * camera.zoom;
       for (const [stroke, width] of [['rgba(0,0,0,0.85)', 3.5], ['#ffffff', 1.5]] as const) {
@@ -928,143 +843,190 @@ export function makeView(cfg: ViewConfig): View {
     }
   }
 
-  function drawSelectionRings() {
-    const selected: Array<ReturnType<typeof simState.store.all>[number]> = [];
-    // Selection is per seat in shared state: only ever draw this viewer's own. In a
-    // lockstep match the opponent's rings and routes would otherwise show through fog.
+  // Selection is per seat in shared state: only ever draw this viewer's own. In a
+  // lockstep match the opponent's rings and routes would otherwise show through fog.
+  const selected: Entity[] = [];
+  const pickedAt = new Map<EntityId, number>();
+  function gatherSelected(): void {
+    selected.length = 0;
     for (const e of simState.store.all()) {
       if (e.components.selection?.selected && e.components.position
         && e.components.faction?.team === (cfg.viewerTeam ?? 'player')) selected.push(e);
     }
-    const nSel = selected.length;
-    const showTags = nSel > 0 && nSel <= 4;
-    const zRing = Math.min(camera.zoom, 1.25);
-    const lineW = Math.min(2.25, 1.2 + 0.4 * zRing);
+    for (const id of pickedAt.keys()) if (!simState.store.get(id)?.components.selection?.selected) pickedAt.delete(id);
+    for (const e of selected) if (!pickedAt.has(e.id)) pickedAt.set(e.id, animTick);
+  }
+  /** 0 → 1 over the first moments of being selected. */
+  const pickEase = (id: EntityId): number => {
+    if (reducedMotion.matches) return 1;
+    const t = Math.min(1, (animTick - (pickedAt.get(id) ?? animTick)) / 11);
+    return 1 - Math.pow(1 - t, 3);
+  };
 
-    // Deduplicate queued routes: one path from the selected-group centroid.
-    const queued = selected.filter(e => {
-      const mv = e.components.movement;
-      return !!mv?.target && (mv.orderQueue?.length ?? 0) > 0;
-    });
-    const bf = battlefieldRect();
-    if (queued.length > 0) {
-      context.save();
-      context.beginPath();
-      context.rect(bf.x, bf.y, bf.w, bf.h);
-      context.clip();
-      const attack = queued.some(e => e.components.movement?.attackMove ||
-        (e.components.movement?.orderQueue ?? []).some(w => w.attackMove));
-      let sx = 0, sy = 0;
-      for (const e of queued) {
-        const p = worldToScreen(e.components.position!, camera);
-        sx += p.sx; sy += p.sy;
-      }
-      sx /= queued.length; sy /= queued.length;
-      const maxLegs = queued.reduce((m, e) => Math.max(m, 1 + (e.components.movement?.orderQueue?.length ?? 0)), 0);
-      const stops: { sx: number; sy: number }[] = [];
-      for (let i = 0; i < maxLegs; i++) {
-        let wx = 0, wy = 0, c = 0;
-        for (const e of queued) {
-          const mv = e.components.movement!;
-          const w = i === 0 ? mv.target : mv.orderQueue?.[i - 1];
-          if (!w) continue;
-          wx += w.wx; wy += w.wy; c += 1;
-        }
-        if (c === 0) break;
-        stops.push(worldToScreen({ wx: wx / c, wy: wy / c }, camera));
-      }
-      context.strokeStyle = attack ? 'rgba(255,140,60,0.75)' : 'rgba(255,255,0,0.55)';
-      context.fillStyle = attack ? 'rgba(255,140,60,0.85)' : 'rgba(255,255,0,0.75)';
-      context.lineWidth = lineW;
-      context.setLineDash([5, 5]);
-      context.beginPath();
-      context.moveTo(sx, sy);
-      for (const s of stops) context.lineTo(s.sx, s.sy);
-      context.stroke();
-      context.setLineDash([]);
-      for (const s of stops) {
-        context.beginPath();
-        context.arc(s.sx, s.sy, Math.min(3.5, 2.5 * zRing), 0, Math.PI * 2);
-        context.fill();
-      }
-      context.restore();
+  /** Rings lie on the ground, so they go under the units standing in them. */
+  function drawSelectionRings() {
+    const z = camera.zoom;
+    for (const e of visible) {
+      if (!HEROES.has(e.components.faction?.faction ?? '')) continue;
+      const p = worldToScreen(interpolated(e, e.components.position!), camera);
+      if (onScreen(p.sx, p.sy, 60)) fx.drawGlow(context, '#62cfff', p.sx, p.sy, 26 * z);
     }
-
     for (const e of selected) {
-      const pos = e.components.position!;
-      const screenPos = worldToScreen(interpolated(e, pos), camera);
-      const size = TILE_SIZE_PX * 0.8 * zRing;
+      if (e.components.building) continue;
+      const p = worldToScreen(interpolated(e, e.components.position!), camera);
+      if (!onScreen(p.sx, p.sy, 60)) continue;
+      const kind = e.components.faction?.faction ?? '';
+      const ease = pickEase(e.id);
+      const r = (ON_FOOT.has(kind) ? 11.5 : kind === 'super_heavy_tank' ? 27 : 20.5) * z * (1.45 - 0.45 * ease);
+      context.globalAlpha = ease;
+      context.fillStyle = 'rgba(125,240,192,0.13)';
+      context.beginPath(); context.arc(p.sx, p.sy, r, 0, Math.PI * 2); context.fill();
+      context.strokeStyle = 'rgba(6,20,16,0.55)'; context.lineWidth = Math.max(2.4, 2.8 * z); context.stroke();
+      context.strokeStyle = SELECTION_COLOR; context.lineWidth = Math.max(1.1, 1.35 * z); context.stroke();
+    }
+    context.globalAlpha = 1;
+  }
 
-      // Rally flag (FG-1): a selected producer shows where its units will gather —
-      // dashed line from the building to a small pennant at the rally point.
-      const rally = e.components.production?.rally;
-      if (rally) {
-        const r = worldToScreen(rally, camera);
-        context.save();
-        context.beginPath();
-        context.rect(bf.x, bf.y, bf.w, bf.h);
-        context.clip();
-        context.strokeStyle = 'rgba(120,255,160,0.75)';
-        context.lineWidth = lineW;
-        context.setLineDash([4, 4]);
-        context.beginPath();
-        context.moveTo(screenPos.sx, screenPos.sy);
-        context.lineTo(r.sx, r.sy);
-        context.stroke();
-        context.setLineDash([]);
-        // Pennant: pole + triangular flag.
-        context.beginPath();
-        context.moveTo(r.sx, r.sy);
-        context.lineTo(r.sx, r.sy - 14 * zRing);
-        context.stroke();
-        context.fillStyle = 'rgba(120,255,160,0.9)';
-        context.beginPath();
-        context.moveTo(r.sx, r.sy - 14 * zRing);
-        context.lineTo(r.sx + 9 * zRing, r.sy - 11 * zRing);
-        context.lineTo(r.sx, r.sy - 8 * zRing);
-        context.closePath();
-        context.fill();
-        context.restore();
+  /** Structures get corner brackets, and everything small enough gets a name tag. */
+  function drawSelectionMarks() {
+    const z = camera.zoom;
+    const showTags = selected.length > 0 && selected.length <= 4;
+    for (const e of selected) {
+      const p = worldToScreen(interpolated(e, e.components.position!), camera);
+      if (!onScreen(p.sx, p.sy, 120)) continue;
+      const kind = e.components.faction?.faction ?? '';
+      let r = 20 * z;
+      if (e.components.building) {
+        const ease = pickEase(e.id);
+        r = spriteWidth(kind, true) * 0.56 * z * (1.3 - 0.3 * ease);
+        const arm = Math.min(12 * z, r * 0.42);
+        context.globalAlpha = ease;
+        for (const [ink, width] of [['rgba(4,16,12,0.7)', 4.4], [SELECTION_COLOR, 2]] as const) {
+          context.strokeStyle = ink; context.lineWidth = width;
+          context.beginPath();
+          for (const [cx, cy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]] as const) {
+            const x = p.sx + cx * r, y = p.sy + cy * r;
+            context.moveTo(x - cx * arm, y); context.lineTo(x, y); context.lineTo(x, y - cy * arm);
+          }
+          context.stroke();
+        }
+        context.globalAlpha = 1;
       }
-
-      // Ground-plane ring: an ellipse under the unit, with a soft glow. Buildings get one
-      // that fits the structure; a unit-sized ring on a base read as a stray decal.
-      const isBuilding = !!e.components.building;
-      const ringR = isBuilding ? sprites.BLDG * 0.56 * camera.zoom : Math.min(size / 2 + 3, TILE_SIZE_PX * 0.55);
-      const ringY = screenPos.sy + (isBuilding ? ringR * 0.12 : ringR * 0.28);
-      context.save();
-      context.strokeStyle = SELECTION_COLOR;
-      context.beginPath();
-      context.ellipse(screenPos.sx, ringY, ringR, ringR * 0.68, 0, 0, Math.PI * 2);
-      context.globalAlpha = 0.28;
-      context.lineWidth = lineW * 3;
-      context.stroke();
-      context.globalAlpha = 1;
-      context.lineWidth = lineW;
-      context.stroke();
-      context.restore();
-
-      const kind = e.components.faction?.faction;
-      if (showTags && kind) drawDesignatorTag(designatorFor(kind), screenPos.sx, screenPos.sy, ringR);
+      if (showTags && kind) drawDesignatorTag(designatorFor(kind), p.sx, p.sy - liftOf(e), r);
     }
   }
 
   // Anchored at the NE point of the selection ring, chamfered like the HUD chrome.
   function drawDesignatorTag(code: string, cx: number, cy: number, ringR: number): void {
     const ax = cx + ringR * Math.SQRT1_2, ay = cy - ringR * Math.SQRT1_2;
-    const w = 22, h = 14;
-    context.save();
-    chamferedRectPath(context, ax - 2, ay - h, w, h, 3);
-    context.fillStyle = 'rgba(8,9,12,0.82)';
+    const w = 21, h = 14;
+    chamferedRectPath(context, ax, ay - h, w, h, 3);
+    context.fillStyle = 'rgba(8,12,14,0.85)';
     context.fill();
     context.strokeStyle = SELECTION_COLOR;
     context.lineWidth = 1;
     context.stroke();
-    context.fillStyle = '#e8ecf2';
-    context.font = 'bold 9px monospace';
-    context.textAlign = 'left';
+    context.fillStyle = INK.text;
+    context.font = font(12, 700);
+    context.textAlign = 'center';
     context.textBaseline = 'middle';
-    context.fillText(code, ax + 2, ay - h / 2 + 1);
+    context.fillText(code, ax + w / 2, ay - h / 2 + 1);
+    context.textAlign = 'left';
+  }
+
+  // ── Orders ──────────────────────────────────────────────────────────────────
+  // Units sent together share one route: a line from the middle of the group, with a
+  // small mark where each of them will stand. Dashes run toward the destination.
+  interface Party { lead: WorldPos; members: Entity[] }
+  function drawOrders(): void {
+    if (!selected.length) return;
+    const z = Math.min(1.4, camera.zoom);
+    const flow = reducedMotion.matches ? 0 : -(animTick * 0.45) % 13;
+    const parties: Party[] = [];
+    const targets = new Set<EntityId>();
+    for (const e of selected) {
+      const mv = e.components.movement;
+      const victim = e.components.combat?.targetId;
+      if (victim != null) targets.add(victim);
+      if (!mv?.target) continue;
+      const near = parties.find(p => Math.hypot(p.lead.wx - mv.target!.wx, p.lead.wy - mv.target!.wy) < TILE_SUBUNITS * (4 + Math.sqrt(selected.length) * 1.2));
+      if (near) near.members.push(e); else parties.push({ lead: mv.target, members: [e] });
+    }
+    context.save();
+    const bf = battlefieldRect();
+    context.beginPath(); context.rect(bf.x, 0, bf.w, stage.h); context.clip();
+    for (const party of parties.slice(0, 6)) {
+      const legs = party.members.reduce((m, e) => Math.max(m, 1 + (e.components.movement?.orderQueue?.length ?? 0)), 0);
+      const attack = party.members.some(e => e.components.movement?.attackMove || e.components.movement?.orderQueue?.some(w => w.attackMove));
+      const color = attack ? ATTACK_COLOR : SELECTION_COLOR;
+      let wx = 0, wy = 0;
+      for (const e of party.members) { const at = interpolated(e, e.components.position!); wx += at.wx; wy += at.wy; }
+      let from = worldToScreen({ wx: wx / party.members.length, wy: wy / party.members.length }, camera);
+      context.strokeStyle = color; context.fillStyle = color;
+      context.lineWidth = 1.5;
+      for (let i = 0; i < legs; i++) {
+        let sx = 0, sy = 0, n = 0;
+        for (const e of party.members) {
+          const stop = i === 0 ? e.components.movement!.target : e.components.movement!.orderQueue?.[i - 1];
+          if (!stop) continue;
+          const at = worldToScreen(stop, camera);
+          sx += at.sx; sy += at.sy; n += 1;
+          if (party.members.length > 1) {
+            context.globalAlpha = 0.6;
+            context.beginPath(); context.arc(at.sx, at.sy, 2 * z, 0, Math.PI * 2); context.fill();
+          }
+        }
+        if (!n) break;
+        const to = { sx: sx / n, sy: sy / n };
+        const len = Math.hypot(to.sx - from.sx, to.sy - from.sy);
+        if (len > 14) {
+          const ux = (to.sx - from.sx) / len, uy = (to.sy - from.sy) / len, stop = 9 * z;
+          context.globalAlpha = 0.62;
+          context.setLineDash([7, 6]); context.lineDashOffset = flow;
+          context.beginPath(); context.moveTo(from.sx + ux * 12, from.sy + uy * 12); context.lineTo(to.sx - ux * stop, to.sy - uy * stop); context.stroke();
+          context.setLineDash([]);
+        }
+        context.globalAlpha = 0.95;
+        context.beginPath(); context.arc(to.sx, to.sy, 6 * z, 0, Math.PI * 2); context.stroke();
+        context.beginPath(); context.arc(to.sx, to.sy, 2.2 * z, 0, Math.PI * 2); context.fill();
+        if (legs > 1) {
+          context.font = font(13, 700); context.textAlign = 'left'; context.textBaseline = 'alphabetic';
+          context.fillText(String(i + 1), to.sx + 9 * z, to.sy - 4 * z);
+        }
+        from = to;
+      }
+    }
+    // Whatever the selection is shooting at.
+    for (const id of targets) {
+      const foe = simState.store.get(id);
+      if (!foe?.components.position || !visible.includes(foe)) continue;
+      const p = worldToScreen(interpolated(foe, foe.components.position), camera);
+      const r = (foe.components.building ? spriteWidth(foe.components.faction?.faction ?? '', true) * 0.55 : 18) * camera.zoom;
+      const turn = reducedMotion.matches ? 0 : animTick * 0.012;
+      context.globalAlpha = 0.75; context.strokeStyle = '#ff5a4a'; context.lineWidth = 1.6;
+      for (let i = 0; i < 4; i++) {
+        const a = turn + i * Math.PI / 2;
+        context.beginPath(); context.arc(p.sx, p.sy - liftOf(foe), r, a, a + 0.7); context.stroke();
+      }
+    }
+    // Rally points: where a producer sends what it builds.
+    for (const e of selected) {
+      const rally = e.components.production?.rally;
+      if (!rally) continue;
+      const a = worldToScreen(e.components.position!, camera), r = worldToScreen(rally, camera);
+      context.strokeStyle = RALLY_COLOR; context.fillStyle = RALLY_COLOR;
+      context.globalAlpha = 0.6; context.lineWidth = 1.5;
+      context.setLineDash([7, 6]); context.lineDashOffset = flow;
+      context.beginPath(); context.moveTo(a.sx, a.sy); context.lineTo(r.sx, r.sy); context.stroke();
+      context.setLineDash([]);
+      context.globalAlpha = 1;
+      const wave = reducedMotion.matches ? 0 : Math.sin(animTick * 0.12) * 1.6 * z;
+      context.beginPath(); context.ellipse(r.sx, r.sy, 5 * z, 2.6 * z, 0, 0, Math.PI * 2); context.stroke();
+      context.beginPath(); context.moveTo(r.sx, r.sy); context.lineTo(r.sx, r.sy - 20 * z); context.stroke();
+      context.beginPath(); context.moveTo(r.sx, r.sy - 20 * z);
+      context.quadraticCurveTo(r.sx + 7 * z, r.sy - 21 * z + wave, r.sx + 14 * z, r.sy - 16 * z + wave);
+      context.lineTo(r.sx, r.sy - 11 * z); context.closePath(); context.fill();
+    }
     context.restore();
   }
 
@@ -1073,32 +1035,45 @@ export function makeView(cfg: ViewConfig): View {
     const box = getSelectionBox?.();
     if (!box || (box.width === 0 && box.height === 0)) return;
     const { x, y, width, height } = box;
-
-    context.fillStyle = 'rgba(125, 240, 192, 0.10)';
+    context.fillStyle = 'rgba(125, 240, 192, 0.09)';
     context.fillRect(x, y, width, height);
-    context.strokeStyle = SELECTION_COLOR;
+    context.strokeStyle = 'rgba(125,240,192,0.55)';
     context.lineWidth = 1;
     context.strokeRect(x + 0.5, y + 0.5, width, height);
+    const arm = Math.min(12, width / 3, height / 3);
+    context.strokeStyle = SELECTION_COLOR; context.lineWidth = 2.5;
+    context.beginPath();
+    for (const [cx, cy] of [[0, 0], [1, 0], [1, 1], [0, 1]] as const) {
+      const px = x + cx * width, py = y + cy * height, dx = cx ? -arm : arm, dy = cy ? -arm : arm;
+      context.moveTo(px + dx, py); context.lineTo(px, py); context.lineTo(px, py + dy);
+    }
+    context.stroke();
   }
 
-  // Draw confirmation markers (owned by the command system, passed in via cfg).
+  // Order acknowledged: four arrowheads close on the point, red when it lands on a foe.
   function drawConfirmationMarkers() {
     if (!confirmationMarkers || confirmationMarkers.length === 0) return;
-
+    const viewer = cfg.viewerTeam ?? 'player';
+    const z = camera.zoom;
     for (const marker of confirmationMarkers) {
-      const screenPos = worldToScreen(marker.target, camera);
-      const progress = marker.remaining / 10; // 10 ticks lifetime
-
-      // Two rings collapsing onto the point: reads as "there", not as a static badge.
-      context.strokeStyle = CONFIRMATION_COLOR;
-      context.lineWidth = 1.5;
-      context.globalAlpha = progress;
-      for (const k of [1, 0.55]) {
-        const r = (5 + 13 * progress * k) * camera.zoom;
-        context.beginPath();
-        context.ellipse(screenPos.sx, screenPos.sy, r, r * 0.68, 0, 0, Math.PI * 2);
-        context.stroke();
+      const p = worldToScreen(marker.target, camera);
+      const left = marker.remaining / 10; // 10 ticks lifetime
+      const hostile = visible.some(e => e.components.health && e.components.faction?.team !== viewer && e.components.faction?.team !== undefined
+        && Math.hypot(e.components.position!.wx - marker.target.wx, e.components.position!.wy - marker.target.wy) < TILE_SUBUNITS * 0.8);
+      const color = hostile ? '#ff5a4a' : SELECTION_COLOR;
+      context.globalAlpha = Math.min(1, left * 1.6);
+      context.strokeStyle = color; context.fillStyle = color; context.lineWidth = 2;
+      context.beginPath(); context.arc(p.sx, p.sy, (4 + 12 * left) * z, 0, Math.PI * 2); context.stroke();
+      const d = (8 + 15 * left) * z, w = 4.5 * z;
+      context.beginPath();
+      for (let i = 0; i < 4; i++) {
+        const c = Math.cos(i * Math.PI / 2 + Math.PI / 4), n = Math.sin(i * Math.PI / 2 + Math.PI / 4);
+        context.moveTo(p.sx + c * (d - 7 * z), p.sy + n * (d - 7 * z));
+        context.lineTo(p.sx + c * d - n * w, p.sy + n * d + c * w);
+        context.lineTo(p.sx + c * d + n * w, p.sy + n * d - c * w);
+        context.closePath();
       }
+      context.fill();
       context.globalAlpha = 1;
     }
   }
@@ -1107,25 +1082,24 @@ export function makeView(cfg: ViewConfig): View {
   // A trailing pale segment shows damage just taken, so hits read even in a crowd.
   const hpGhost = new Map<EntityId, number>();
   function drawHealthBars() {
-    const fog = getFog?.();
     const decay = 1 - Math.exp(-frameDtMs / 450);
     const zoomed = Math.min(camera.zoom, 1.5);
-    for (const e of simState.store.all()) {
+    for (const e of visible) {
       const health = e.components.health;
       if (!health) continue;
       const ratio = Math.max(0, Math.min(1, health.hp / health.maxHp));
       const selected = !!e.components.selection?.selected && e.components.faction?.team === (cfg.viewerTeam ?? 'player');
       if (ratio >= 1 && !selected) { hpGhost.delete(e.id); continue; }
-      const pos = e.components.position;
-      if (!pos || !seenByViewer(e, fog)) continue;
-      const screenPos = worldToScreen(interpolated(e, pos), camera);
-      if (screenPos.sx < -60 || screenPos.sy < -60 || screenPos.sx > stage.w + 60 || screenPos.sy > stage.h + 60) continue;
+      const screenPos = worldToScreen(interpolated(e, e.components.position!), camera);
+      if (!onScreen(screenPos.sx, screenPos.sy, 60)) continue;
 
       const isBuilding = !!e.components.building;
-      const barWidth = (isBuilding ? sprites.BLDG * 0.72 : TILE_SIZE_PX * 0.8) * zoomed;
+      const kind = e.components.faction?.faction ?? '';
+      const wide = spriteWidth(kind, isBuilding);
+      const barWidth = (isBuilding ? wide * 0.8 : Math.max(18, wide * 0.72)) * zoomed;
       const barHeight = isBuilding ? 5 : 3.5;
       const barX = screenPos.sx - barWidth / 2;
-      const barY = screenPos.sy - (isBuilding ? sprites.BLDG * 0.5 : TILE_SIZE_PX * 0.56) * camera.zoom;
+      const barY = screenPos.sy - liftOf(e) - (isBuilding ? wide * 0.6 : wide * 0.5 + 5) * camera.zoom;
 
       let ghost = hpGhost.get(e.id) ?? ratio;
       ghost = ghost > ratio ? ghost + (ratio - ghost) * decay : ratio;
@@ -1137,329 +1111,148 @@ export function makeView(cfg: ViewConfig): View {
       context.fillRect(barX, barY, barWidth * ghost, barHeight);
       context.fillStyle = hpColor(ratio);
       context.fillRect(barX, barY, barWidth * ratio, barHeight);
+      context.fillStyle = 'rgba(255,255,255,0.28)';
+      context.fillRect(barX, barY, barWidth * ratio, 1);
+      if (isBuilding) {
+        context.fillStyle = 'rgba(4,6,10,0.7)';
+        for (let i = 1; i < 6; i++) context.fillRect(barX + (barWidth * i) / 6 - 0.5, barY, 1, barHeight);
+      }
     }
     if (hpGhost.size > 400) hpGhost.clear();
   }
 
-  // Slabs: one pass over the entities. This used to scan every entity for every tile
-  // of the map on every frame (over 200k checks a frame on a 48×48 map).
   function drawSlabs() {
-    for (const e of simState.store.all()) {
-      if (e.components.faction?.faction !== 'concrete_slab' || !e.components.position) continue;
-      const screenPos = worldToScreen(tileToWorldCenter(worldToTile(e.components.position)), camera);
-      const ss = TILE_SIZE_PX * camera.zoom;
-      context.fillStyle = SLAB_COLOR;
-      context.fillRect(
-        Math.floor(screenPos.sx - ss / 2),
-        Math.floor(screenPos.sy - ss / 2),
-        Math.ceil(ss) + 1,
-        Math.ceil(ss) + 1,
-      );
+    for (const e of visible) {
+      if (e.components.faction?.faction !== 'concrete_slab') continue;
+      const t = worldToTile(e.components.position!);
+      ground.drawSlab(context, camera, t.tx, t.ty);
     }
   }
 
-  // Draw placement ghost
+  // The structure being placed, as a projection standing on its footprint.
   function drawPlacementGhost() {
     const placement = getPlacementMode?.();
     if (!placement || !structures) return;
-
     const structure = structures.find((s) => s.id === placement.structureId);
     if (!structure) return;
 
     // Validity + reason come from the ONE contract validator (no duplicated rules).
-    const result = validatePlacement(simState, structure, placement.tile, cfg.viewerTeam ?? 'player');
-    const valid = result.valid;
-    const reason = result.reason ?? '';
-
-    // Draw ghost
-    const ghostColor = valid ? VALID_GHOST_COLOR : INVALID_GHOST_COLOR;
-    const tilePos = tileToWorldCenter(placement.tile);
-    const screenPos = worldToScreen(tilePos, camera);
-    const size = TILE_SIZE_PX * structure.footprint.w * camera.zoom;
-
-    context.fillStyle = ghostColor;
-    context.fillRect(
-      Math.floor(screenPos.sx - size / 2),
-      Math.floor(screenPos.sy - size / 2),
-      size,
-      size,
-    );
-
-    // Draw border
-    context.strokeStyle = valid ? '#00ff00' : '#ff0000';
-    context.lineWidth = 2;
-    context.strokeRect(
-      Math.floor(screenPos.sx - size / 2),
-      Math.floor(screenPos.sy - size / 2),
-      size,
-      size,
-    );
-
-    // Draw reason text if invalid
-    if (!valid && reason) {
-      context.fillStyle = '#ffffff';
-      context.font = '12px monospace';
-      context.textBaseline = 'top';
-      context.fillText(reason, screenPos.sx - size / 2, screenPos.sy - size / 2 - 15);
-    }
-  }
-
-  // Draw VICTORY/DEFEAT banner
-  function drawVictoryBanner() {
-    const victory = getVictory?.();
-    if (!victory || !victory.over) return;
-
     const viewer = cfg.viewerTeam ?? 'player';
-    const bannerText = victory.winner === viewer ? 'VICTORY' : 'DEFEAT';
-    const bannerColor = victory.winner === viewer ? '#00ff00' : '#ff0000';
+    const result = validatePlacement(simState, structure, placement.tile, viewer);
+    const ink = result.valid ? '#5cffb0' : '#ff5a4a';
+    const p = worldToScreen(tileToWorldCenter(placement.tile), camera);
+    const cell = TILE_SIZE_PX * camera.zoom, n = structure.footprint.w, size = cell * n;
+    const x = p.sx - size / 2, y = p.sy - size / 2;
+    const breath = reducedMotion.matches ? 0.5 : 0.5 + 0.5 * Math.sin(animTick * 0.09);
 
-    context.fillStyle = 'rgba(0, 0, 0, 0.7)';
-    context.fillRect(0, 0, stage.w, stage.h);
-
-    context.fillStyle = bannerColor;
-    context.font = 'bold 60px monospace';
-    context.textAlign = 'center';
-    context.textBaseline = 'middle';
-    context.fillText(bannerText, stage.w / 2, stage.h / 2);
-  }
-
-  // Deterministic per-tile hash in [0,1) (stable across frames — texture doesn't crawl).
-  function tileHash(tx: number, ty: number, salt: number): number {
-    let h = (tx * 374761393 + ty * 668265263 + salt * 2246822519) >>> 0;
-    h = (h ^ (h >>> 13)) * 1274126177;
-    h = (h ^ (h >>> 16)) >>> 0;
-    return h / 4294967296;
-  }
-
-  // ── Terrain: baked ONCE at map load, blitted every frame ──────────────────────
-  // RENDER-COST DISCIPLINE: the old implementation re-ran per-tile fill + jittered
-  // detail + edge-blend for every VISIBLE tile every frame — real jitter/triangulation
-  // recompute at 60fps. Obsidian Bloom bakes the whole static field (base fill +
-  // shatterFacet grain + edge blends + the grafted contour/elevation-hint pass) into
-  // one offscreen canvas here; drawTerrain() below just blits a camera-transformed
-  // view of it. Only the fog-of-war overlay (flat alpha rects, no jitter) stays
-  // per-frame — cheap, and it has to (fog changes tick to tick).
-  let terrainBaked: HTMLCanvasElement | null = null;
-
-  function bakeTerrain(): HTMLCanvasElement {
-    const { width, height } = simState.grid;
-    const cv = document.createElement('canvas');
-    // Baked at 2× (the tiles are 128px) so the ground stays sharp on real display
-    // pixels; large maps stop at 4096 to stay within safe canvas memory.
-    const density = stage.lowFidelity() ? 1 : Math.min(2, 4096 / (Math.max(width, height, 1) * TILE_SIZE_PX));
-    cv.width = Math.max(1, Math.round(width * TILE_SIZE_PX * density));
-    cv.height = Math.max(1, Math.round(height * TILE_SIZE_PX * density));
-    const c = cv.getContext('2d') as CanvasRenderingContext2D;
-    c.scale(density, density);
-    c.imageSmoothingQuality = 'high';
-    for (let ty = 0; ty < height; ty++) {
-      for (let tx = 0; tx < width; tx++) {
-        const type = simState.grid.terrainAt({ tx, ty });
-        const tileKey = `${tx},${ty}`;
-        const px = tx * TILE_SIZE_PX, py = ty * TILE_SIZE_PX, S = TILE_SIZE_PX;
-        const shard = simState.shardDensity.get(tileKey) ?? 0;
-        const tile = sprites.getTerrainTile(type, tileHash(tx, ty, 7) < 0.5 ? 0 : 1, shard);
-        if (tile) {
-          c.drawImage(tile, px, py, S, S);
-          // Quiet high-frequency albedo so infantry reads above the ground.
-          // Crystal deposits retain their bright resource identity.
-          c.fillStyle = (TERRAIN[type] ?? TERRAIN_FALLBACK).base;
-          c.globalAlpha = type === 'SHARD' ? 0.12 : 0.58;
-          c.fillRect(px, py, S, S);
-          c.globalAlpha = 1;
-        } else {
-          // Procedural fallback: shatterFacet basalt field + per-terrain detail.
-          const style = TERRAIN[type] ?? TERRAIN_FALLBACK;
-          const v = tileHash(tx, ty, 1);
-          c.fillStyle = mix(style.base, v < 0.5 ? style.dark : style.light, 0.22);
-          c.fillRect(px, py, S, S);
-          shatterFacetRect(c, px, py, S, S, {
-            seed: hashStr(`terrain|${tx}|${ty}`), facetScale: Math.max(16, Math.round(S * 0.55)),
-            baseColor: style.base, valueJitter: 0.12, jitter: 0.4,
-          });
-          bakeTerrainDetail(c, type, style, tx, ty, px, py);
-        }
-      }
-    }
-    // Paint contours after every tile: the next tile must not erase an edge.
-    for (let ty = 0; ty < height; ty++) {
-      for (let tx = 0; tx < width; tx++) {
-        bakeTerrainEdges(c, simState.grid.terrainAt({ tx, ty }), tx, ty,
-          tx * TILE_SIZE_PX, ty * TILE_SIZE_PX, width, height);
-      }
-    }
-    return cv;
-  }
-
-  // Blend each tile edge toward a differing neighbour + ambient shadow under raised
-  // rock + the grafted contour/elevation-hint pass: a jittered neutral cyan-white
-  // line paralleling any RAISED_TERRAIN boundary (reuses the SAME jitteredLine the
-  // corruption cracks use, just recolored — "passable vs not" readable at a glance,
-  // zero new primitives). Baked once, not per-frame.
-  function bakeTerrainEdges(c: CanvasRenderingContext2D, type: string, tx: number, ty: number, px: number, py: number, width: number, height: number): void {
-    const style = TERRAIN[type] ?? TERRAIN_FALLBACK;
-    const S = TILE_SIZE_PX, B = 6;
-    const sides: [number, number][] = [[1, 0], [-1, 0], [0, 1], [0, -1]];
-    for (const [dx, dy] of sides) {
-      const nx = tx + dx, ny = ty + dy;
-      if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
-      const nt = simState.grid.terrainAt({ tx: nx, ty: ny });
-      if (nt === type) continue;
-      const nStyle = TERRAIN[nt] ?? TERRAIN_FALLBACK;
-
-      const x0 = dx === 1 ? px + S : px, y0 = dy === 1 ? py + S : py;
-      const edge = c.createLinearGradient(x0, y0, x0 - dx * B, y0 - dy * B);
-      edge.addColorStop(0, mix(style.base, nStyle.base, 0.5));
-      edge.addColorStop(1, 'transparent');
-      c.fillStyle = edge;
-      c.globalAlpha = 0.55;
-      if (dx === 1) c.fillRect(px + S - B, py, B, S);
-      else if (dx === -1) c.fillRect(px, py, B, S);
-      else if (dy === 1) c.fillRect(px, py + S - B, S, B);
-      else c.fillRect(px, py, S, B);
-
-      const raisedHere = RAISED_TERRAIN.has(type), raisedThere = RAISED_TERRAIN.has(nt);
-      if (raisedThere && !raisedHere) {
-        c.fillStyle = 'rgba(0,0,0,0.28)';
-        c.globalAlpha = 0.5;
-        if (dx === 1) c.fillRect(px + S - 3, py, 3, S);
-        else if (dx === -1) c.fillRect(px, py, 3, S);
-        else if (dy === 1) c.fillRect(px, py + S - 3, S, 3);
-        else c.fillRect(px, py, S, 3);
-      }
-      c.globalAlpha = 1;
-
-      // Contour hint, drawn once per pair (from the raised side only).
-      if (raisedHere && !raisedThere) {
-        const seed = hashStr(`contour|${tx}|${ty}|${dx}|${dy}`);
-        const opts = { seed, amplitude: 3, segments: 5, color: CONTOUR_COLOR, alpha: 0.22, lineWidth: 1.4 };
-        if (dx === 1) jitteredLine(c, px + S, py, px + S, py + S, opts);
-        else if (dx === -1) jitteredLine(c, px, py, px, py + S, opts);
-        else if (dy === 1) jitteredLine(c, px, py + S, px + S, py + S, opts);
-        else jitteredLine(c, px, py, px + S, py, opts);
-      }
-    }
-  }
-
-  // Cheap deterministic grain/cracks/ridges/flecks per terrain type (baked).
-  function bakeTerrainDetail(c: CanvasRenderingContext2D, type: string, style: TerrainStyle, tx: number, ty: number, px: number, py: number): void {
-    const S = TILE_SIZE_PX;
-    if (type === 'ROCK' || type === 'IMPASSABLE') {
-      c.fillStyle = style.dark;
-      for (let i = 0; i < 3; i++) {
-        const hx = tileHash(tx, ty, 10 + i), hy = tileHash(tx, ty, 20 + i);
-        c.fillRect(px + Math.floor(hx * (S - 8)), py + Math.floor(hy * (S - 8)), 4 + Math.floor(hx * 4), 3 + Math.floor(hy * 3));
-      }
-      c.fillStyle = style.light;
-      c.fillRect(px + 2, py + 2, S - 4, 1);
-    } else if (type === 'SHARD') {
-      // Crystalline flecks — violet-teal, deliberately not magenta (corruption stays uncontested).
-      for (let i = 0; i < 5; i++) {
-        const hx = tileHash(tx, ty, 30 + i), hy = tileHash(tx, ty, 40 + i);
-        c.fillStyle = i % 2 ? style.light : '#8fe8d4';
-        const s = 2 + Math.floor(tileHash(tx, ty, 50 + i) * 2);
-        c.fillRect(px + Math.floor(hx * (S - s)), py + Math.floor(hy * (S - s)), s, s);
-      }
-    } else if (type === 'DUNE') {
-      c.fillStyle = style.light;
-      const r = Math.floor(tileHash(tx, ty, 60) * (S - 12)) + 4;
-      c.fillRect(px + 3, py + r, S - 6, 2);
-      c.fillStyle = style.dark;
-      c.fillRect(px + 3, py + r + 2, S - 6, 1);
-    } else {
-      for (let i = 0; i < 4; i++) {
-        const hx = tileHash(tx, ty, 70 + i), hy = tileHash(tx, ty, 80 + i);
-        c.fillStyle = hx < 0.5 ? style.dark : style.light;
-        c.fillRect(px + Math.floor(hx * (S - 3)), py + Math.floor(hy * (S - 3)), 2, 2);
-      }
-    }
-  }
-
-  // One pixel per tile: fog state as alpha. Rebuilt once per sim tick, not per frame,
-  // then stretched with smoothing onto the field for soft-edged fog, and without it
-  // onto the radar. The old pass filled ~2,300 squares a frame for each of them.
-  let fogCanvas: HTMLCanvasElement | null = null;
-  let fogImage: ImageData | null = null;
-  let fogBuiltTick = -1;
-  function fogLayer(fog: { visible: Set<string>; explored: Set<string> }): HTMLCanvasElement {
-    const { width, height } = simState.grid;
-    if (!fogCanvas) {
-      fogCanvas = document.createElement('canvas');
-      fogCanvas.width = Math.max(1, width);
-      fogCanvas.height = Math.max(1, height);
-    }
-    const c = fogCanvas.getContext('2d') as CanvasRenderingContext2D;
-    if (!fogImage) fogImage = c.createImageData(fogCanvas.width, fogCanvas.height);
-    if (fogBuiltTick !== simState.tick) {
-      fogBuiltTick = simState.tick;
-      const d = fogImage.data;
-      let i = 0;
-      for (let ty = 0; ty < height; ty++) {
-        for (let tx = 0; tx < width; tx++) {
-          const key = `${tx},${ty}`;
-          const explored = fog.explored.has(key);
-          d[i] = explored ? 6 : 7; d[i + 1] = explored ? 8 : 7; d[i + 2] = explored ? 11 : 7;
-          d[i + 3] = !explored ? 255 : fog.visible.has(key) ? 0 : 158;
-          i += 4;
-        }
-      }
-      c.putImageData(fogImage, 0, 0);
-    }
-    return fogCanvas;
-  }
-
-  // Blit the baked field through the camera transform, then the soft fog on top.
-  function drawTerrain(): void {
-    if (!terrainBaked) terrainBaked = bakeTerrain();
-    const { width, height } = simState.grid;
-    const worldToBakedPx = TILE_SIZE_PX / TILE_SUBUNITS;
-    const fieldW = width * TILE_SIZE_PX, fieldH = height * TILE_SIZE_PX;
     context.save();
-    // transform(), not setTransform(): this composes with the stage scale and any shake.
-    context.transform(
-      camera.zoom, 0, 0, camera.zoom,
-      -camera.x * worldToBakedPx * camera.zoom, -camera.y * worldToBakedPx * camera.zoom,
-    );
-    context.drawImage(terrainBaked, 0, 0, fieldW, fieldH);
+    context.fillStyle = result.valid ? 'rgba(92,255,176,0.16)' : 'rgba(255,90,74,0.24)';
+    context.fillRect(x, y, size, size);
+    context.strokeStyle = ink; context.lineWidth = 1; context.globalAlpha = 0.45;
+    for (let i = 0; i <= n; i++) {
+      context.beginPath();
+      context.moveTo(x + i * cell, y); context.lineTo(x + i * cell, y + size);
+      context.moveTo(x, y + i * cell); context.lineTo(x + size, y + i * cell);
+      context.stroke();
+    }
+    context.globalAlpha = 0.66 + 0.2 * breath;
+    sprites.drawHologram(context, structure.id, viewer, p.sx, p.sy, camera.zoom, result.valid ? 'valid' : 'invalid');
+    context.globalAlpha = 1; context.lineWidth = 2;
+    const arm = cell * 0.32, out = 3 + 2 * breath;
+    context.beginPath();
+    for (const [cx, cy] of [[0, 0], [1, 0], [1, 1], [0, 1]] as const) {
+      const px = x + cx * size + (cx ? out : -out), py = y + cy * size + (cy ? out : -out);
+      context.moveTo(px + (cx ? -arm : arm), py); context.lineTo(px, py); context.lineTo(px, py + (cy ? -arm : arm));
+    }
+    context.stroke();
+    if (!result.valid && result.reason) {
+      context.font = font(14, 600); context.textAlign = 'center'; context.textBaseline = 'middle';
+      const w = context.measureText(result.reason).width + 18;
+      context.fillStyle = 'rgba(28,8,8,0.88)'; context.fillRect(p.sx - w / 2, y - 32, w, 21);
+      context.fillStyle = '#ffb3a8'; context.fillText(result.reason, p.sx, y - 21);
+    }
     context.restore();
   }
 
+  // The end of a match: a band wipes across, and the word settles into it.
+  let endedAt = -1;
+  function drawVictoryBanner() {
+    const victory = getVictory?.();
+    if (!victory || !victory.over) { endedAt = -1; return; }
+    if (endedAt < 0) endedAt = performance.now();
+    const t = reducedMotion.matches ? 1 : Math.min(1, (performance.now() - endedAt) / 900);
+    const ease = 1 - Math.pow(1 - t, 3);
+    const won = victory.winner === (cfg.viewerTeam ?? 'player');
+    const ink = won ? '#ffd76a' : '#ff6a55';
+    const cy = stage.h * 0.42, half = 64 * ease;
+    context.save();
+    context.fillStyle = `rgba(4,5,9,${(0.62 * ease).toFixed(3)})`;
+    context.fillRect(0, 0, stage.w, stage.h);
+    const band = context.createLinearGradient(0, 0, stage.w, 0);
+    const tint = won ? '70,50,14' : '74,18,14';
+    band.addColorStop(0, `rgba(${tint},0)`); band.addColorStop(0.5, `rgba(${tint},0.9)`); band.addColorStop(1, `rgba(${tint},0)`);
+    context.fillStyle = band; context.fillRect(0, cy - half, stage.w, half * 2);
+    const rule = context.createLinearGradient(0, 0, stage.w, 0);
+    rule.addColorStop(0, `${ink}00`); rule.addColorStop(0.5, ink); rule.addColorStop(1, `${ink}00`);
+    context.fillStyle = rule;
+    context.fillRect(0, cy - half, stage.w, 2); context.fillRect(0, cy + half - 2, stage.w, 2);
+    context.globalAlpha = ease;
+    context.textAlign = 'center'; context.textBaseline = 'middle';
+    context.translate(stage.w / 2, cy); context.scale(1.25 - 0.25 * ease, 1.25 - 0.25 * ease);
+    context.font = font(84, 700);
+    context.fillStyle = 'rgba(0,0,0,0.6)'; context.fillText(won ? 'VICTORY' : 'DEFEAT', 0, 4);
+    context.fillStyle = ink; context.fillText(won ? 'VICTORY' : 'DEFEAT', 0, 0);
+    context.restore();
+  }
+
+  const nothingHidden = (): boolean => false;
   // Fog goes over the ground and everything standing on it, so a unit at the edge of
   // sight fades with the terrain instead of popping against a hard square.
   function drawFog(): void {
     const fog = getFog?.();
     if (!fog) return;
-    const { width, height } = simState.grid;
-    const worldToBakedPx = TILE_SIZE_PX / TILE_SUBUNITS;
-    const layer = fogLayer(fog);
-    context.save();
-    context.transform(
-      camera.zoom, 0, 0, camera.zoom,
-      -camera.x * worldToBakedPx * camera.zoom, -camera.y * worldToBakedPx * camera.zoom,
-    );
-    context.drawImage(layer, 0, 0, width * TILE_SIZE_PX, height * TILE_SIZE_PX);
-    context.restore();
+    fogField.update(fog, simState.tick, (frameDtMs * 60) / 1000);
+    fogField.draw(context, camera);
   }
 
-  // A baked edge falloff that seats the field under the HUD. Per stage size, not per frame.
+  /** The map's own border sinks into the dark, so its last row is not a ruled line. */
+  function drawMapEdge(): void {
+    const depth = 40 * camera.zoom;
+    const a = worldToScreen({ wx: 0, wy: 0 }, camera), b = worldToScreen({ wx: worldW, wy: worldH }, camera);
+    const strip = (x0: number, y0: number, x1: number, y1: number, x: number, y: number, w: number, h: number): void => {
+      const g = context.createLinearGradient(x0, y0, x1, y1);
+      g.addColorStop(0, 'rgba(7,8,14,1)'); g.addColorStop(0.4, 'rgba(7,8,14,0.55)'); g.addColorStop(1, 'rgba(7,8,14,0)');
+      context.fillStyle = g; context.fillRect(x, y, w, h);
+    };
+    if (a.sx > -depth) strip(a.sx, 0, a.sx + depth, 0, a.sx, 0, depth, stage.h);
+    if (b.sx < stage.w + depth) strip(b.sx, 0, b.sx - depth, 0, b.sx - depth, 0, depth, stage.h);
+    if (a.sy > -depth) strip(0, a.sy, 0, a.sy + depth, 0, a.sy, stage.w, depth);
+    if (b.sy < stage.h + depth) strip(0, b.sy, 0, b.sy - depth, 0, b.sy - depth, stage.w, depth);
+  }
+
+  // An edge falloff that seats the field under the HUD. Four strips of one baked frame:
+  // the clear middle of a full-screen image still costs a full-screen blend.
   let vignette: HTMLCanvasElement | null = null;
-  let vignetteKey = '';
   function drawVignette(): void {
     if (stage.lowFidelity()) return;
-    const key = `${stage.w}x${stage.h}`;
-    if (!vignette || vignetteKey !== key) {
+    const N = 128, EDGE = 18;
+    if (!vignette) {
       vignette = document.createElement('canvas');
-      vignette.width = 256;
-      vignette.height = 256;
+      vignette.width = vignette.height = N;
       const c = vignette.getContext('2d') as CanvasRenderingContext2D;
-      const g = c.createRadialGradient(128, 128, 96, 128, 128, 182);
-      g.addColorStop(0, 'rgba(0,0,0,0)');
-      g.addColorStop(1, 'rgba(0,0,0,0.22)');
-      c.fillStyle = g;
-      c.fillRect(0, 0, 256, 256);
-      vignetteKey = key;
+      const img = c.createImageData(N, N);
+      const fall = (d: number): number => { const t = Math.min(1, d / EDGE); return t * t * (3 - 2 * t); };
+      for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+        const clear = fall(Math.min(x, N - 1 - x)) * fall(Math.min(y, N - 1 - y));
+        img.data[(y * N + x) * 4 + 3] = (1 - clear) * 96;
+      }
+      c.putImageData(img, 0, 0);
     }
-    context.drawImage(vignette, 0, 0, stage.w, stage.h);
+    const kx = stage.w / N, ky = stage.h / N, inner = N - EDGE * 2;
+    context.drawImage(vignette, 0, 0, N, EDGE, 0, 0, stage.w, EDGE * ky);
+    context.drawImage(vignette, 0, N - EDGE, N, EDGE, 0, (N - EDGE) * ky, stage.w, EDGE * ky);
+    context.drawImage(vignette, 0, EDGE, EDGE, inner, 0, EDGE * ky, EDGE * kx, inner * ky);
+    context.drawImage(vignette, N - EDGE, EDGE, EDGE, inner, (N - EDGE) * kx, EDGE * ky, EDGE * kx, inner * ky);
   }
 
   // ── Corruption / Avarice (grafted War Room idea): a bounded, localized crack-
@@ -1471,7 +1264,7 @@ export function makeView(cfg: ViewConfig): View {
   // ("incremental redraw only on tiles whose Avarice value changed"); the pulse/
   // colour intensity are live per-frame off the cached geometry (cheap — a redraw,
   // not a re-triangulation). Magenta (#c23ff0→#6b1a8f) is reserved solely for this
-  // signal — Shard's resource glow stays violet-teal (bakeTerrainDetail above) so
+  // signal — living Shard glows violet (ground.ts) so
   // the two never read as the same alarm.
   const initialShardDensity = new Map(simState.shardDensity);
   interface CorruptionEntry { bucket: number; seed: number; branches: CrackBranch[]; }
@@ -1513,16 +1306,6 @@ export function makeView(cfg: ViewConfig): View {
       context.save();
       context.translate(s.sx, s.sy);
       context.scale(camera.zoom, camera.zoom);
-      // Crystal lattice underlay under Avarice cracks (view-only; PNG already loaded).
-      const lattice = sprites.getNamedTerrainTile(bucket % 2 ? 'crystal_lattice_2' : 'crystal_lattice')
-        ?? sprites.getNamedTerrainTile('crystal_lattice');
-      if (lattice) {
-        const reach = TILE_SIZE_PX * (0.6 + CORRUPTION_REACH_TILES * (bucket / (AVARICE_BUCKETS - 1)));
-        const side = reach * 2.2;
-        context.globalAlpha = 0.18 + avarice * 0.35;
-        context.drawImage(lattice, -side / 2, -side / 2, side, side);
-        context.globalAlpha = 1;
-      }
       drawCrackNetwork(context, entry.branches, { colorCore: '#c23ff0', colorEdge: '#6b1a8f', intensity: avarice, pulse, baseWidth: 1.6 });
       context.restore();
     }
@@ -1538,40 +1321,13 @@ export function makeView(cfg: ViewConfig): View {
     return SILHOUETTE_QS || (globalThis as unknown as { __debugSilhouette?: boolean }).__debugSilhouette === true;
   }
 
-  // ── Color helpers ─────────────────────────────────────────────────────────
-  function rgb(hex: string): [number, number, number] {
-    // Accept both #rgb shorthand and #rrggbb (shorthand → NaN channels otherwise).
-    let h = hex.replace('#', '');
-    if (h.length === 3) h = h.split('').map((c) => c + c).join('');
-    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
-  }
-  function toHex(n: number): string {
-    return Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
-  }
-  // Linear blend a→b by t in [0,1].
-  function mix(a: string, b: string, t: number): string {
-    const [ar, ag, ab] = rgb(a);
-    const [br, bg, bb] = rgb(b);
-    return `#${toHex(ar + (br - ar) * t)}${toHex(ag + (bg - ag) * t)}${toHex(ab + (bb - ab) * t)}`;
-  }
-
-  // Angle (radians) a unit should face. Combat targeting first; otherwise the
-  // next path waypoint; otherwise observed interpolated travel. Idle keeps the
-  // last view-owned heading (never snaps north). Large turns are eased in the view.
-  function desiredFacing(
-    e: ReturnType<typeof simState.store.all>[number],
-    pos: WorldPos,
-    interp: WorldPos,
-    prevPos: WorldPos | undefined,
-  ): number | null {
-    const combat = e.components.combat;
-    if (combat?.targetId != null) {
-      const t = simState.store.get(combat.targetId);
-      const tp = t?.components.position;
-      if (tp) return Math.atan2(tp.wy - pos.wy, tp.wx - pos.wx);
-    }
-    const mv = e.components.movement;
-    const wp = mv?.path[0];
+  // Where a hull should point: along its path, or along the way it is actually moving.
+  // Kinds without a turret turn their whole body to fire instead.
+  function hullGoal(e: Entity, interp: WorldPos, prevPos: WorldPos | undefined, turreted: boolean): number | null {
+    const targetId = e.components.combat?.targetId;
+    const at = !turreted && targetId != null ? simState.store.get(targetId)?.components.position : undefined;
+    if (at) return Math.atan2(at.wy - interp.wy, at.wx - interp.wx);
+    const wp = e.components.movement?.path[0];
     if (wp) return Math.atan2(wp.wy - interp.wy, wp.wx - interp.wx);
     if (prevPos) {
       const dx = interp.wx - prevPos.wx, dy = interp.wy - prevPos.wy;
@@ -1580,142 +1336,191 @@ export function makeView(cfg: ViewConfig): View {
     return null;
   }
 
-  function lerpAngle(from: number, to: number, t: number): number {
-    let d = to - from;
+  function turnToward(from: number, to: number, rate: number): number {
     const TAU = Math.PI * 2;
-    d = ((d + Math.PI) % TAU + TAU) % TAU - Math.PI;
-    return from + d * t;
+    const d = (((to - from + Math.PI) % TAU) + TAU) % TAU - Math.PI;
+    return from + d * (1 - Math.exp(-rate * (animationDtMs / 1000)));
   }
 
-  function facingAngle(
-    e: ReturnType<typeof simState.store.all>[number],
-    pos: WorldPos,
-    interp?: WorldPos,
-    prevPos?: WorldPos,
-  ): number {
-    const want = desiredFacing(e, pos, interp ?? pos, prevPos);
-    const prev = headingById.get(e.id);
-    if (want == null) return prev ?? -Math.PI / 2;
-    if (prev == null) {
-      headingById.set(e.id, want);
-      return want;
+  /** Ease an entity's hull and gun toward where they should point. */
+  function poseOf(e: Entity, interp: WorldPos, prevPos: WorldPos | undefined, turreted: boolean): Pose {
+    let pose = poseById.get(e.id);
+    const goal = e.components.building ? null : hullGoal(e, interp, prevPos, turreted);
+    if (!pose) {
+      const start = goal ?? -Math.PI / 2;
+      pose = { hull: start, aim: start, trackX: interp.wx, trackY: interp.wy };
+      poseById.set(e.id, pose);
     }
-    const t = 1 - Math.exp(-10 * (animationDtMs / 1000));
-    const next = lerpAngle(prev, want, t);
-    headingById.set(e.id, next);
-    return next;
+    if (goal !== null) pose.hull = turnToward(pose.hull, goal, 10);
+    if (!turreted) { pose.aim = pose.hull; return pose; }
+    const targetId = e.components.combat?.targetId;
+    const at = targetId != null ? simState.store.get(targetId)?.components.position : undefined;
+    if (at) pose.aim = turnToward(pose.aim, Math.atan2(at.wy - interp.wy, at.wx - interp.wx), 11);
+    // An idle emplacement sweeps its arc; an idle tank squares its gun with the hull.
+    else if (e.components.building) pose.aim = turnToward(pose.aim, -Math.PI / 2 + Math.sin(animTick * 0.0055 + e.id * 2.1) * 1.3, reducedMotion.matches ? 0 : 2);
+    else pose.aim = turnToward(pose.aim, pose.hull, 3.4);
+    return pose;
   }
 
-  function pruneHeadings(): void {
-    const alive = new Set<EntityId>();
-    for (const e of simState.store.all()) alive.add(e.id);
-    for (const id of headingById.keys()) if (!alive.has(id)) headingById.delete(id);
-  }
-
-  // Shells in flight (FG-3): a bright tracer dot + short motion trail.
+  // Shells in flight (FG-3). Siege rounds climb and fall; tank rounds fly flat and fast.
   function drawProjectiles() {
-    const fog = getFog?.();
-    for (const e of simState.store.all()) {
+    const z = camera.zoom;
+    for (const e of visible) {
       const proj = e.components.projectile;
-      const pos = e.components.position;
-      if (!proj || !pos || !seenByViewer(e, fog)) continue;
-      const p = worldToScreen(interpolated(e, pos), camera);
-      const dx = proj.target.wx - pos.wx, dy = proj.target.wy - pos.wy;
-      const len = Math.hypot(dx, dy) || 1;
-      const tx = p.sx - (dx / len) * 10 * camera.zoom;
-      const ty = p.sy - (dy / len) * 10 * camera.zoom;
-      context.strokeStyle = 'rgba(255,214,90,0.7)';
-      context.lineWidth = 2 * camera.zoom;
-      context.beginPath(); context.moveTo(tx, ty); context.lineTo(p.sx, p.sy); context.stroke();
-      context.fillStyle = '#ffe9a8';
-      context.beginPath(); context.arc(p.sx, p.sy, 2.4 * camera.zoom, 0, Math.PI * 2); context.fill();
+      if (!proj) continue;
+      const pos = interpolated(e, e.components.position!);
+      const p = worldToScreen(pos, camera);
+      if (!onScreen(p.sx, p.sy, 80)) continue;
+      const lobbed = weapons.weapons[proj.weaponId]?.type === 'SIEGE';
+      const from = shellFrom.get(e.id) ?? pos;
+      const total = Math.hypot(proj.target.wx - from.wx, proj.target.wy - from.wy) || 1;
+      const k = Math.min(1, Math.hypot(pos.wx - from.wx, pos.wy - from.wy) / total);
+      const height = lobbed ? Math.sin(k * Math.PI) * Math.min(64, (total / TILE_SUBUNITS) * 9) : 2;
+      const heading = Math.atan2(proj.target.wy - pos.wy, proj.target.wx - pos.wx);
+      const ux = Math.cos(heading), uy = Math.sin(heading) - (lobbed ? Math.cos(k * Math.PI) * 0.55 : 0);
+      const x = p.sx, y = p.sy - height * z;
+      if (lobbed) {
+        context.fillStyle = 'rgba(4,3,8,0.4)';
+        context.beginPath(); context.ellipse(p.sx + height * 0.3 * z, p.sy, 4 * z, 2.4 * z, heading, 0, Math.PI * 2); context.fill();
+      }
+      if (Math.random() < animationDtMs * 0.045) fx.trail(pos.wx, pos.wy, height, !lobbed);
+      const tail = (lobbed ? 11 : 17) * z;
+      context.globalCompositeOperation = 'lighter';
+      const streak = context.createLinearGradient(x - ux * tail, y - uy * tail, x, y);
+      streak.addColorStop(0, 'rgba(255,150,60,0)'); streak.addColorStop(1, 'rgba(255,214,130,0.9)');
+      context.strokeStyle = streak; context.lineCap = 'round'; context.lineWidth = (lobbed ? 3.4 : 2.8) * z;
+      context.beginPath(); context.moveTo(x - ux * tail, y - uy * tail); context.lineTo(x, y); context.stroke();
+      context.lineCap = 'butt';
+      fx.drawGlow(context, '#ffc873', x, y, (lobbed ? 10 : 8) * z);
+      context.globalCompositeOperation = 'source-over';
     }
+  }
+
+  /** Lamps, damage, gun pose and how much of a structure is standing. One object, reused. */
+  const look: BuildingLook = { damage: 0, lit: true, aim: 0, recoil: 0, built: 1 };
+  const wallAt = new Map<number, string>();
+  const tileKeyOf = (tx: number, ty: number): number => ty * (mapWidth + 2) + tx;
+
+  /** Neighbouring wall posts join up, so a wall is a wall and not a row of blocks. */
+  function drawWallLinks(): void {
+    wallAt.clear();
+    for (const e of visible) {
+      if (!WALLS.has(e.components.faction?.faction ?? '')) continue;
+      const t = worldToTile(e.components.position!);
+      wallAt.set(tileKeyOf(t.tx, t.ty), e.components.faction?.team ?? 'neutral');
+    }
+    if (wallAt.size < 2) return;
+    for (const [key, team] of wallAt) {
+      const tx = key % (mapWidth + 2), ty = Math.floor(key / (mapWidth + 2));
+      const p = worldToScreen(tileToWorldCenter({ tx, ty }), camera);
+      if (!onScreen(p.sx, p.sy, 80)) continue;
+      if (wallAt.get(tileKeyOf(tx, ty + 1)) === team) sprites.drawWallLink(context, team, p.sx, p.sy, camera.zoom, true);
+      if (wallAt.get(tileKeyOf(tx + 1, ty)) === team) sprites.drawWallLink(context, team, p.sx, p.sy, camera.zoom, false);
+    }
+  }
+
+  function drawAprons(): void {
+    for (const e of visible) {
+      if (!e.components.building) break; // structures sort first
+      const kind = e.components.faction?.faction ?? '';
+      if (NO_APRON.has(kind)) continue;
+      const p = worldToScreen(e.components.position!, camera);
+      if (onScreen(p.sx, p.sy, 90 * camera.zoom)) ground.drawApron(context, p.sx, p.sy, footprintOf.get(kind) ?? 1, camera.zoom);
+    }
+  }
+
+  function drawStructure(e: Entity, kind: string, team: string, sx: number, sy: number, ticks: number): void {
+    const pos = e.components.position!;
+    const c = e.components;
+    const built = (c.building?.buildProgress ?? 100) / 100;
+    const hp = c.health ? c.health.hp / Math.max(1, c.health.maxHp) : 1;
+    const wide = spriteWidth(kind, true);
+    const turreted = sprites.hasTurret(kind, team);
+    look.damage = built < 1 ? 0 : hp < 0.33 ? 2 : hp < 0.66 ? 1 : 0;
+    look.lit = built >= 1 && c.power?.powered !== false;
+    look.built = built;
+    look.aim = turreted ? poseOf(e, pos, undefined, true).aim : 0;
+    const since = 24 - ((firingUntil.get(e.id) ?? 0) - animTick);
+    look.recoil = turreted && since >= 0 && since < 14 && !reducedMotion.matches ? Math.sin((since / 14) * Math.PI) * 3 : 0;
+    sprites.drawBuildingBody(context, kind, team, sx, sy, animTick, camera.zoom, look);
+
+    if (built < 1) {
+      const top = wide * (0.5 - built);
+      if (Math.random() < ticks * 0.16) fx.weldSparks(pos.wx + (Math.random() - 0.5) * wide * 6, pos.wy + top * (TILE_SUBUNITS / TILE_SIZE_PX));
+      const w = wide * 0.8 * camera.zoom, y = sy + wide * 0.56 * camera.zoom;
+      context.fillStyle = 'rgba(6,9,14,0.85)'; context.fillRect(sx - w / 2 - 1, y - 1, w + 2, 6);
+      context.fillStyle = INK.gold; context.fillRect(sx - w / 2, y, w * built, 4);
+      return;
+    }
+    if (c.power?.powered === false && Math.floor(animTick / 26) % 2 === 0) {
+      const y = sy - wide * 0.3 * camera.zoom, z = camera.zoom;
+      context.fillStyle = 'rgba(8,8,12,0.75)'; context.beginPath(); context.arc(sx, y, 8 * z, 0, Math.PI * 2); context.fill();
+      context.fillStyle = INK.gold; context.beginPath();
+      context.moveTo(sx + 1.5 * z, y - 6 * z); context.lineTo(sx - 4 * z, y + 1 * z); context.lineTo(sx - 0.5 * z, y + 1 * z);
+      context.lineTo(sx - 1.5 * z, y + 6 * z); context.lineTo(sx + 4 * z, y - 1.4 * z); context.lineTo(sx + 0.6 * z, y - 1.4 * z); context.fill();
+    }
+    if (look.damage && c.health) {
+      if (Math.random() < ticks * (look.damage === 2 ? 0.1 : 0.035)) fx.smoulder(pos.wx, pos.wy, wide * 0.28, look.damage === 2);
+    }
+    const px = TILE_SUBUNITS / TILE_SIZE_PX;
+    if (kind === 'refinery' && look.lit && Math.random() < ticks * 0.045) fx.exhaust(pos.wx - 14 * px, pos.wy - 26 * px, 'steam', 4.5, 0.3);
+    else if (kind === 'processing_plant' && look.lit && Math.random() < ticks * 0.03) fx.exhaust(pos.wx - 6 * px, pos.wy - 13 * px, 'violet', 3, 0.3);
+    else if (kind === 'war_factory' && look.lit && c.production?.current && Math.random() < ticks * 0.05) fx.weldSparks(pos.wx + (Math.random() - 0.5) * 18 * px, pos.wy + 14 * px);
+  }
+
+  function drawTroop(e: Entity, kind: string, team: string, interp: WorldPos, prevPos: WorldPos | undefined, sx: number, sy: number, ticks: number): void {
+    const pos = e.components.position!;
+    const flying = !!e.components.movement?.flying;
+    const pose = poseOf(e, interp, prevPos, sprites.hasTurret(kind, team));
+    const anim = unitAnim(e, pos, prevPos);
+    const rolling = !flying && !ON_FOOT.has(kind) && kind !== 'riftmaw';
+    if (anim === 'moving' && rolling) {
+      if (Math.random() < ticks * 0.13 && fx.count() < 520) fx.dust(interp.wx, interp.wy, pose.hull, spriteWidth(kind, false));
+      if (TRACKED.has(kind) && Math.hypot(interp.wx - pose.trackX, interp.wy - pose.trackY) > TILE_SUBUNITS * 0.3) {
+        ground.scar('track', interp.wx, interp.wy, kind === 'super_heavy_tank' ? 26 : 19, pose.hull, 0.2);
+        pose.trackX = interp.wx; pose.trackY = interp.wy;
+      }
+    }
+    // The load shows: a full hopper throws violet light.
+    const cargo = e.components.harvest?.cargo ?? 0;
+    if (cargo > 0) {
+      context.globalCompositeOperation = 'lighter';
+      const was = context.globalAlpha;
+      context.globalAlpha = was * Math.min(0.8, 0.2 + cargo / 700);
+      fx.drawGlow(context, '#a06bff', sx, sy, 24 * camera.zoom);
+      context.globalAlpha = was;
+      context.globalCompositeOperation = 'source-over';
+    }
+    sprites.drawUnit(context, kind, team, undefined, pose.hull, sx, sy, unitFrame(e.id), camera.zoom, anim, pose.aim, flying ? AIR_LIFT : 0);
+    const health = e.components.health;
+    if (rolling && health && health.hp < health.maxHp * 0.4 && Math.random() < ticks * 0.05) fx.smoulder(interp.wx, interp.wy, 5, health.hp < health.maxHp * 0.18);
   }
 
   function drawEntities() {
-    const fog = getFog?.();
-    // Draw buildings first (units render on top of their footprints).
-    const ordered = [...simState.store.all()].sort((a, b) =>
-      (a.components.building ? 0 : 1) - (b.components.building ? 0 : 1)
-      || (a.components.position?.wy ?? 0) - (b.components.position?.wy ?? 0)
-      || a.id - b.id);
-
-    for (const e of ordered) {
-      const pos = e.components.position;
-      if (!pos) continue;
-      // Shells in flight draw separately (drawProjectiles), not as units.
+    const ticks = (animationDtMs * 60) / 1000;
+    const viewer = cfg.viewerTeam ?? 'player';
+    const flat = silhouetteActive();
+    if (flat) context.filter = 'grayscale(1) saturate(0) brightness(0.6) contrast(1.35)';
+    for (const e of visible) {
       if (e.components.projectile) continue;
-      // Stealth (XP-3): the foe's cloaked units are INVISIBLE; your own render
-      // ghosted so you can still command them.
-      const cloaked = e.components.stealth?.cloaked === true;
-      const mine = e.components.faction?.team === (cfg.viewerTeam ?? 'player');
-      if (cloaked && !mine) continue;
-      // TP-3: construction sites render as translucent scaffolding.
-      const siteProgress = e.components.building?.buildProgress ?? 100;
-
-      // Hide entities in unseen fog (player units always sit in visible tiles).
-      if (fog) {
-        const t = worldToTile(pos);
-        if (!fog.visible.has(`${t.tx},${t.ty}`)) continue;
-      }
-      // Set per-entity opacity only after visibility culling, so a hidden site
-      // or cloaked unit cannot leave the next visible sprite translucent.
-      context.globalAlpha = cloaked && mine ? 0.45 : siteProgress < 100 ? 0.55 : 1;
-
-      // Interpolate for smooth movement.
+      const pos = e.components.position!;
       const prevPos = simState.prevPositions.get(e.id);
-      const alpha = Math.min(1, accMs / STEP_MS);
-      const interp: WorldPos = prevPos
-        ? { wx: prevPos.wx + (pos.wx - prevPos.wx) * alpha, wy: prevPos.wy + (pos.wy - prevPos.wy) * alpha }
-        : pos;
+      const interp = interpolated(e, pos);
       const { sx, sy } = worldToScreen(interp, camera);
       // Skip anything fully off screen (the biggest sprites reach ~1.5 tiles past centre).
-      const reach = TILE_SIZE_PX * 2.5 * camera.zoom;
-      if (sx < -reach || sy < -reach || sx > stage.w + reach || sy > stage.h + reach) { context.globalAlpha = 1; continue; }
-
-      const team = e.components.faction?.team;
-      const teamKey = team ?? 'neutral';
-      const style = teamStyles[teamKey] ?? NEUTRAL_TEAM;
+      if (!onScreen(sx, sy, TILE_SIZE_PX * 2.5 * camera.zoom)) continue;
       const kind = e.components.faction?.faction ?? '';
-
-      // Hunter events (Riftmaw = the planet's punishing hunter, always neutral):
-      // a live achromatic filter swaps the draw to grayscale + drops any colour
-      // glow, so an awakened hunter reads as a distinct alarm silhouette rather
-      // than another faction unit. The QA silhouette toggle takes priority when on.
-      const isHunter = kind === 'riftmaw';
-      const entityFilter = silhouetteActive() ? 'grayscale(1) saturate(0) brightness(0.6) contrast(1.35)'
-        : isHunter ? 'grayscale(1) brightness(0.92)' : 'none';
-      if (entityFilter !== 'none') context.filter = entityFilter;
-
-      if (e.components.building) {
-        // Baked lit body (S7-2) + live animated accents on top.
-        sprites.drawBuildingBody(context, kind, teamKey, sx, sy, Math.floor(animTick), camera.zoom);
-        drawBuildingAccents(kind, sx, sy, style, camera.zoom, e.id);
-        if (siteProgress < 100) { // TP-3: site progress bar
-          const bw2 = 30 * camera.zoom;
-          context.fillStyle = 'rgba(10,14,20,0.8)';
-          context.fillRect(sx - bw2 / 2, sy - 26 * camera.zoom, bw2, 4);
-          context.fillStyle = '#ffd34d';
-          context.fillRect(sx - bw2 / 2, sy - 26 * camera.zoom, bw2 * (siteProgress / 100), 4);
-        }
-      } else {
-        // Cargo glow (harvester) draws under the baked sprite, then the sprite.
-        if (e.components.movement?.flying) {
-          // Air (XP-5): lift the sprite + a soft ground shadow sells altitude.
-          context.fillStyle = 'rgba(0,0,0,0.30)';
-          context.beginPath();
-          context.ellipse(sx, sy + 6 * camera.zoom, 10 * camera.zoom, 4 * camera.zoom, 0, 0, Math.PI * 2);
-          context.fill();
-          drawUnitUnderlay(e, kind, sx, sy - 14 * camera.zoom, camera.zoom);
-          sprites.drawUnit(context, kind, teamKey, undefined, facingAngle(e, interp, interp, prevPos), sx, sy - 14 * camera.zoom, unitFrame(e.id), camera.zoom, unitAnim(e, pos, prevPos));
-        } else {
-          drawUnitUnderlay(e, kind, sx, sy, camera.zoom);
-          sprites.drawUnit(context, kind, teamKey, undefined, facingAngle(e, interp, interp, prevPos), sx, sy, unitFrame(e.id), camera.zoom, unitAnim(e, pos, prevPos));
-        }
-      }
-      if (entityFilter !== 'none') context.filter = 'none';
-      context.globalAlpha = 1; // reset the stealth ghosting (XP-3)
+      if (kind === 'concrete_slab') continue;
+      const team = e.components.faction?.team ?? 'neutral';
+      // Your own cloaked units render ghosted so you can still command them; the foe's
+      // never made it into `visible`.
+      const ghosted = e.components.stealth?.cloaked === true && team === viewer;
+      if (ghosted) context.globalAlpha = 0.45;
+      if (e.components.building) drawStructure(e, kind, team, sx, sy, ticks);
+      else drawTroop(e, kind, team, interp, prevPos, sx, sy, ticks);
+      if (ghosted) context.globalAlpha = 1;
     }
+    if (flat) context.filter = 'none';
   }
 
   function unitFrame(id: EntityId): number {
@@ -1725,102 +1530,37 @@ export function makeView(cfg: ViewConfig): View {
 
   // What a unit is doing right now, for §0.6 animation-strip selection: firing
   // (window set by the muzzle detector) beats moving (interpolation delta) beats idle.
-  function unitAnim(e: ReturnType<typeof simState.store.all>[number], pos: WorldPos, prevPos: WorldPos | undefined): UnitAnim {
+  function unitAnim(e: Entity, pos: WorldPos, prevPos: WorldPos | undefined): UnitAnim {
     if ((firingUntil.get(e.id) ?? 0) > animTick) return 'firing';
     const moving = !!prevPos && Math.abs(pos.wx - prevPos.wx) + Math.abs(pos.wy - prevPos.wy) > 0.01;
     return moving ? 'moving' : 'idle';
   }
 
-  // Harvester ore-load glow, drawn UNDER the baked sprite so the crystal cargo
-  // reads through the hopper (the only per-instance unit state we surface visually).
-  function drawUnitUnderlay(e: ReturnType<typeof simState.store.all>[number], kind: string, sx: number, sy: number, scale: number): void {
-    if (kind !== 'harvester') return;
-    const cargo = e.components.harvest?.cargo ?? 0;
-    if (cargo <= 0) return;
-    context.save();
-    context.globalAlpha = Math.min(0.85, 0.3 + cargo / 700);
-    context.fillStyle = '#c9a6ff';
-    context.beginPath();
-    context.ellipse(sx, sy - 2, TILE_SIZE_PX * 0.26 * scale, TILE_SIZE_PX * 0.2 * scale, 0, 0, Math.PI * 2);
-    context.fill();
-    context.restore();
-  }
-
-  // Live animated accents drawn ON TOP of a building's baked body (the baked body
-  // carries the static silhouette + shading; only motion lives here).
-  function drawBuildingAccents(kind: string, sx: number, sy: number, style: TeamStyle, scale: number, id: EntityId): void {
-    context.save();
-    const S = TILE_SIZE_PX * scale, t = reducedMotion.matches ? 0 : animTick + (id % 17) * 7;
-    const big = kind === 'construction_yard' || kind === 'refinery';
-    const halfH = (big ? S * 1.2 : S * 0.82) / 2;
-    const top = sy - halfH * 0.6; // baked body is roughly centred; top-ish anchor
-
-    if (kind === 'refinery') {
-      const opacity = context.globalAlpha;
-      for (let i = 0; i < 3; i++) {
-        const puff = ((t + i * 30) % 90) / 90;
-        context.globalAlpha = opacity * Math.sin(puff * Math.PI) * 0.25;
-        context.fillStyle = '#b9b2bf';
-        context.beginPath();
-        context.arc(sx - S * 0.28 + Math.sin(puff * 3) * 3 * scale, top - puff * 20 * scale, (2 + puff * 5) * scale, 0, Math.PI * 2);
-        context.fill();
-      }
-    } else if (kind === 'construction_yard') {
-      context.strokeStyle = mix(style.accent, '#000', 0.1); context.lineWidth = 2.5;   // crane arm
-      context.beginPath(); context.moveTo(sx - S * 0.5, top + 4); context.lineTo(sx + S * 0.55, top - S * 0.28); context.stroke();
-      const hook = sx - S * 0.5 + (Math.sin(t * 0.04) * 0.5 + 0.5) * (S * 1.05);        // sweeping hook
-      context.strokeStyle = '#3a352a'; context.lineWidth = 1.5;
-      context.beginPath(); context.moveTo(hook, top); context.lineTo(hook, top + S * 0.3); context.stroke();
-      context.fillStyle = mix('#5a1a14', '#ff4a3d', (Math.sin(t * 0.08) + 1) / 2);                        // beacon blink
-      context.beginPath(); context.arc(sx + S * 0.55, top - S * 0.28, 3, 0, Math.PI * 2); context.fill();
-    } else if (kind === 'power_node') {
-      context.strokeStyle = mix(style.accent, '#000', 0.1); context.lineWidth = 2;      // mast
-      context.beginPath(); context.moveTo(sx, top); context.lineTo(sx, top - S * 0.34); context.stroke();
-      context.fillStyle = mix('#0a5563', '#00e5ff', (Math.sin(t * 0.06) + 1) / 2);                        // pulse
-      context.fillRect(sx - 2, top - S * 0.34 - 3, 4, 4);
+  // Shardstorm (XP-5): violet murk, wind-driven grit, and now and then a flash.
+  function drawStorm(): void {
+    if (!cfg.isStorm?.()) return;
+    context.fillStyle = 'rgba(122,82,210,0.13)';
+    context.fillRect(0, 0, stage.w, stage.h);
+    if (reducedMotion.matches) return;
+    context.lineWidth = 1.2;
+    for (let i = 0; i < 70; i++) {
+      const speed = 9 + (i % 7) * 2.2;
+      const x = ((i * 397 + animTick * speed) % (stage.w + 200)) - 100, y = (i * 211 + animTick * speed * 0.22) % (stage.h + 40);
+      context.strokeStyle = i % 3 ? 'rgba(214,190,255,0.2)' : 'rgba(236,224,255,0.34)';
+      context.beginPath(); context.moveTo(x, y); context.lineTo(x - 16 - speed * 1.6, y - 5); context.stroke();
     }
-    context.restore();
-  }
-
-  function drawOrderPlans(): void {
-    context.save();
-    context.lineWidth = 1;
-    context.setLineDash([4, 5]);
-    for (const entity of simState.store.all()) {
-      if (!entity.components.selection?.selected || entity.components.faction?.team !== (cfg.viewerTeam ?? 'player')) continue;
-      const pos = entity.components.position;
-      if (!pos) continue;
-      const mv = entity.components.movement;
-      const rally = entity.components.production?.rally;
-      const points = rally ? [rally] : mv?.target ? [mv.target, ...(mv.orderQueue ?? [])] : [];
-      if (!points.length) continue;
-      const start = worldToScreen(interpolated(entity, pos), camera);
-      context.strokeStyle = rally ? '#e8c985aa' : '#84cfed88';
-      context.fillStyle = rally ? '#ffe0a0' : '#b4e7fa';
-      context.beginPath(); context.moveTo(start.sx, start.sy);
-      for (const point of points) {
-        const end = worldToScreen(point, camera);
-        context.lineTo(end.sx, end.sy);
-      }
-      context.stroke();
-      for (let i = 0; i < points.length; i++) {
-        const end = worldToScreen(points[i]!, camera);
-        context.beginPath(); context.arc(end.sx, end.sy, 4, 0, Math.PI * 2); context.stroke();
-        context.font = '10px monospace'; context.textAlign = 'left';
-        context.fillText(rally ? 'RALLY' : String(i + 1), end.sx + 7, end.sy - 5);
-      }
-    }
-    context.restore();
+    const beat = animTick % 470;
+    if (beat < 9) { context.fillStyle = `rgba(226,208,255,${(0.2 * (1 - beat / 9)).toFixed(3)})`; context.fillRect(0, 0, stage.w, stage.h); }
   }
 
   function render() {
     stage.begin(context);    // pending resize + the logical-to-device transform
-    pruneHeadings();
+    sprites.setPixelRatio(stage.metrics().backingW / stage.w);
     edgeScroll(frameDtMs);   // move mouse to a screen edge → scroll the view (C&C/RA)
     keyScroll(frameDtMs);    // held arrow keys scroll continuously, at any frame rate
     clampCamera();  // keep the view on the map after any pan/zoom
-    // Clear canvas
-    context.fillStyle = '#000000';
+    // Ground nobody has mapped: the fog's own colour, so the map has no visible outside.
+    context.fillStyle = 'rgb(7,8,14)';
     context.fillRect(0, 0, stage.w, stage.h);
 
     // The world, offset by any shake. The HUD below stays perfectly still.
@@ -1831,31 +1571,35 @@ export function makeView(cfg: ViewConfig): View {
     } else {
       shake = 0;
     }
-    drawTerrain();
+    gatherVisible();
+    gatherSelected();
+    ground.draw(context, camera, stage.w, stage.h, getFog ? fogField.solid : nothingHidden);
     drawSlabs();
     drawCorruption(); // bounded Avarice crack-network alarm, ground layer
-    drawDecals();
-    drawProjectiles();
+    ground.drawCrystals(context, camera, stage.w, stage.h, animTick, reducedMotion.matches);
+    drawAprons();
+    drawHulks();
+    fx.drawGround(context, camera, stage.w, stage.h);
+    drawSelectionRings();
+    drawWallLinks();
     drawEntities();
-    drawParticles();
+    drawProjectiles();
+    fx.drawAir(context, camera, stage.w, stage.h);
     drawFog();
+    drawMapEdge();
     drawRankChevrons();
     drawTeamShapeMarkers();
-    drawOrderPlans();
-    drawSelectionRings();
+    drawOrders();
+    drawSelectionMarks();
     drawConfirmationMarkers();
     drawHealthBars();
     context.restore();
 
     drawBoxSelection();
+    drawStorm();
     drawVignette();
-    drawVictoryBanner();
     drawPlacementGhost();
-    // Shardstorm tint (XP-5): the world turns violet while the storm howls.
-    if (cfg.isStorm?.()) {
-      context.fillStyle = 'rgba(140,100,220,0.10)';
-      context.fillRect(0, 0, stage.w, stage.h);
-    }
+    drawVictoryBanner();
 
     // The mission briefing owns the whole screen — hide the HUD behind it so the
     // COMMAND panel doesn't bleed past the briefing frame.
@@ -1867,11 +1611,15 @@ export function makeView(cfg: ViewConfig): View {
       const field = battlefieldRect();
       const lift = selectionPanel.bottomInset();
       context.save();
-      context.fillStyle = '#0b1728ee';
-      context.fillRect(204, stage.h - 33 - lift, field.w - 212, 27);
-      context.fillStyle = '#ffe0a0'; context.font = '11px monospace';
-      context.textAlign = 'left'; context.textBaseline = 'middle';
-      context.fillText(hint, 212, stage.h - 19 - lift, field.w - 228);
+      context.font = font(14, 600);
+      const w = Math.min(field.w - 212, context.measureText(hint).width + 28);
+      const x = Math.max(204, Math.round((field.w - w) / 2)), y = stage.h - 33 - lift;
+      chamferedRectPath(context, x, y, w, 27, 6);
+      context.fillStyle = 'rgba(10,14,21,0.9)'; context.fill();
+      context.strokeStyle = 'rgba(255,208,106,0.55)'; context.lineWidth = 1; context.stroke();
+      context.fillStyle = INK.gold;
+      context.textAlign = 'center'; context.textBaseline = 'middle';
+      context.fillText(hint, x + w / 2, y + 14, w - 16);
       context.restore();
     }
 
@@ -1925,8 +1673,9 @@ export function makeView(cfg: ViewConfig): View {
     }
 
     stepPan(now);
-    stepParticles(animationDtMs * 60 / 1000);
-    stepDecals(animationDtMs * 60 / 1000);
+    fx.step(animationDtMs * 60 / 1000);
+    stepRemains(animationDtMs * 60 / 1000);
+    ground.settle(animationDtMs);
     render();
     requestAnimationFrame(loop);
   }

@@ -20,6 +20,8 @@ export interface MenuItem {
   id: string;
   /** Sidebar label (shortName if the data provides one). */
   name: string;
+  /** Unabbreviated, for wherever it fits. */
+  fullName: string;
   hotkey: string;
   cost: number;
   tier: number;
@@ -46,6 +48,7 @@ function unitItem(u: UnitDef): MenuItem {
     kind: 'train',
     id: u.id,
     name: u.shortName ?? u.name,
+    fullName: u.name,
     hotkey: u.hotkey ?? '',
     cost: u.cost,
     tier: u.tier ?? 1,
@@ -64,6 +67,7 @@ function structureItem(s: StructureDef): MenuItem {
     kind: 'build',
     id: s.id,
     name: s.shortName ?? s.name,
+    fullName: s.name,
     hotkey: s.hotkey ?? '',
     cost: s.cost,
     tier: s.tier ?? 1,

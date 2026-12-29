@@ -2,8 +2,9 @@
   "facings": 1,
   "frames": 1,
   "fps": 0,
-  "chromaKey": "#ff00ff",
   "rotateFrom": "north",
-  "inGameWidthPx": 52,
+  "inGameWidthPx": 50.93,
+  "pivotX": 88.0,
+  "pivotY": 88.0,
   "image": "skimmer_apc__enemy__move.png"
 }

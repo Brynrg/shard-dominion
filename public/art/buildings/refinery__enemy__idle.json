@@ -1,8 +1,10 @@
 {
   "facings": 1,
-  "frames": 4,
-  "fps": 6,
-  "chromaKey": "#ff00ff",
-  "inGameWidthPx": 98,
+  "frames": 2,
+  "fps": 0,
+  "glow": true,
+  "inGameWidthPx": 106.83,
+  "pivotX": 128.0,
+  "pivotY": 152.1,
   "image": "refinery__enemy__idle.png"
 }

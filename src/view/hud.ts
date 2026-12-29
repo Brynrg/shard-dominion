@@ -5,7 +5,10 @@ import type { Camera } from '../sim/coords.js';
 import type { ConstructionOutput } from '../sim/systems/construction.js';
 import type { Refinement } from '../loaders/refinements.js';
 import { SIM_TICK_RATE } from '../sim/loop.js';
-import { chamferedRectPath, shatterFacetRect, hashStr } from './facet.js';
+import { isOperational } from '../sim/factory.js';
+import { chamferedRectPath } from './facet.js';
+import { font, INK } from './theme.js';
+import type { SpriteBank } from './spritebank.js';
 import { itemsForTab, pageOf, pageCount, ROWS_PER_PAGE, type MenuTab, type MenuItem } from './buildMenu.js';
 import type { UnitDef } from '../loaders/units.js';
 import type { StructureDef } from '../loaders/structures.js';
@@ -42,6 +45,8 @@ export interface HUDConfig {
   structures?: readonly StructureDef[];
   /** Whether a prerequisite/producer structure is standing for the viewer's team. */
   hasStructure?: (structureId: string) => boolean;
+  /** Pictures for the build rows. */
+  sprites: SpriteBank;
   /** Whether a refinement's prerequisites + tier gates are satisfied (Phase C2). */
   refinementBlocked?: (r: Refinement) => 'prereq' | 'tier' | 'faction' | null;
 }
@@ -49,9 +54,15 @@ export interface HUDConfig {
 // HQ upgrade ladder (view-side mirror of construction_yard.tierUpgrades).
 const HQ_UPGRADES = [{ toTier: 2, cost: 1000, seconds: 30 }, { toTier: 3, cost: 2000, seconds: 45 }];
 
-/** Typical harvester turnaround, seconds (load a field + drive + dock). Matches the
- *  tuned economy (dockRate 40/s on a 240 cargo ≈ one delivered load per 6s). */
-const HARVEST_CYCLE_SECONDS = 6;
+/** Income is measured over this many one-second samples of delivered Shard. */
+const INCOME_WINDOW = 12;
+
+/** A refinement has no sprite of its own; it borrows the machine it improves. */
+const REFINEMENT_ART: Record<string, readonly [kind: string, building: boolean]> = {
+  harvest: ['harvester', false], damage: ['howitzer', false], armor: ['super_heavy_tank', false],
+  range: ['longbow', false], firepower: ['razor', false], buildTime: ['war_factory', true],
+};
+const ACCENT: Record<string, string> = { concord: '#4fb4ff', emberhand: '#ff7a48', shardborn: '#4fe3b4' };
 
 /** A build-menu button hit-test result: `"train:infantry"`, `"build:barracks"`, … */
 export type BuildAction = string;
@@ -69,17 +80,6 @@ const PANEL_FOOTER_H = 26;
 
 /** Why a disabled build button refused the click (v0.52 EVA feedback). */
 export type DenyReason = 'funds' | 'tier' | 'prereq' | 'cells' | 'busy';
-
-/** A compact human label for a structure id, for "needs a War Factory" hints. */
-function shortLabel(structureId: string): string {
-  const WORDS: Record<string, string> = {
-    power_node: 'Power', war_factory: 'War Fctry', processing_plant: 'Proc Plant',
-    construction_yard: 'Con Yard', barracks_elite: 'Elite Brks', defense_turret: 'Turret',
-    tech_lab: 'Tech Lab', aa_turret: 'AA', armor_upgrade_center: 'Armor Ctr',
-    machine_shop: 'Mach Shop', heavy_gate: 'Gate',
-  };
-  return WORDS[structureId] ?? structureId.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-}
 
 export function makeHUD(cfg: HUDConfig): {
   draw(): void;
@@ -100,163 +100,283 @@ export function makeHUD(cfg: HUDConfig): {
    *  to UNITS lands where you left it. */
   const tabPage: Record<MenuTab, number> = { base: 0, def: 0, units: 0, tech: 0 };
   const tabPages: Record<MenuTab, number> = { base: 1, def: 1, units: 1, tech: 1 }; // last drawn page count
-  const { canvas, stage, simState } = cfg;
+  const { canvas, stage, simState, sprites } = cfg;
   // The sidebar grows with the window. Extra height becomes extra rows per page, so a
   // tall display pages through the roster less.
   const panelHeight = (): number => Math.max(PANEL_MIN_H, stage.h - PANEL_Y - PANEL_FOOTER_H);
   const viewerTeam = cfg.viewerTeam ?? 'player';
   const cargoCapacity = cfg.cargoCapacity ?? 600;
+  const fid = cfg.playerFactionId ?? 'concord';
+  const accent = ACCENT[fid] ?? INK.cyan;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas 2D context not available');
-
-  // Use ctx as non-null after the check
   const context = ctx as CanvasRenderingContext2D;
 
-  // HUD colors
-  const COLORS = {
-    background: 'rgba(0, 0, 0, 0.7)',
-    text: '#ffffff',
-    highlight: '#4a90e2',
-    warning: '#e24a4a',
-    success: '#4caf50',
-    powerOk: '#4caf50',
-    powerLow: '#e24a4a',
+  type Entity = ReturnType<SimState['store']['all']>[number];
+  /** Everything the panel shows about the viewer's side, gathered in one pass. */
+  const own = {
+    harvesters: 0, cargo: 0,
+    refineries: 0, credits: 0, storage: 0, maxStorage: 0, cells: 0, mined: 0,
+    supply: 0, demand: 0,
+    tech: null as { tier: number; upgradingTo: number | null; ticksLeft: number } | null,
+    producers: [] as Entity[],
+    selected: 0, sellable: false, hasPlant: false,
+    repair: null as { repairing: boolean } | null,
+    hero: null as UnitDef | null, cooldowns: {} as Record<string, number>,
   };
-
-  function getHarvester(): { cargo: number; capacity: number } | null {
+  const structureName = new Map((cfg.structures ?? []).map(d => [d.id, d.name]));
+  const nameOf = (id: string): string => structureName.get(id) ?? id.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+  const heroDefs = new Map((cfg.units ?? []).filter(u => u.abilities.length > 0).map(u => [u.id, u]));
+  function survey(): void {
+    own.harvesters = own.cargo = own.refineries = own.credits = own.storage = own.maxStorage = own.cells = own.mined = 0;
+    own.supply = own.demand = own.selected = 0;
+    own.tech = null; own.repair = null; own.hero = null;
+    own.sellable = own.hasPlant = false;
+    own.producers.length = 0;
     for (const e of simState.store.all()) {
-      if (e.components.faction?.team === viewerTeam &&
-          e.components.faction?.faction === 'harvester' && e.components.harvest) {
-        return { cargo: e.components.harvest.cargo || 0, capacity: cargoCapacity };
+      const c = e.components;
+      if (c.faction?.team !== viewerTeam) continue;
+      const kind = c.faction.faction;
+      if (kind === 'harvester' && c.harvest) { own.harvesters += 1; own.cargo += c.harvest.cargo || 0; }
+      if (c.building && c.economy) {
+        own.refineries += 1;
+        own.credits += c.economy.credits || 0;
+        own.storage += c.economy.refineryStorage || 0;
+        own.maxStorage += c.economy.maxStorage || 0;
+        own.cells += c.economy.cells ?? 0;
+        own.mined += c.economy.minedTotal ?? 0;
+      }
+      if (c.power && isOperational(e)) { own.supply += c.power.powerSupply; own.demand += c.power.powerDemand; }
+      if (c.tech && (!own.tech || c.tech.tier > own.tech.tier)) own.tech = c.tech;
+      if (c.production) own.producers.push(e);
+      if (kind === 'processing_plant' && (c.health?.hp ?? 1) > 0) own.hasPlant = true;
+      if (!c.selection?.selected) continue;
+      own.selected += 1;
+      const b = c.building;
+      if (b && (b.buildProgress ?? 100) >= 100) own.sellable = true;
+      // Repair orders exist for the 'player' side only (command.ts).
+      if (b && c.health && c.health.hp < c.health.maxHp && viewerTeam === 'player') own.repair ??= { repairing: !!b.repairing };
+      if (!own.hero) {
+        const def = heroDefs.get(kind);
+        if (def) { own.hero = def; own.cooldowns = c.ability?.cooldowns ?? {}; }
       }
     }
-    return null;
   }
 
-  // The player's economy (never the enemy's — scope by team so affordability is correct).
-  function getRefinery(): { credits: number; storage: number; maxStorage: number; cells: number; mined: number } | null {
-    // Sum across ALL player refineries (buildable refineries add banks + storage).
-    let found = false; let credits = 0, storage = 0, maxStorage = 0, cells = 0, mined = 0;
-    for (const e of simState.store.all()) {
-      if (e.components.faction?.team === viewerTeam && e.components.building && e.components.economy) {
-        found = true;
-        credits += e.components.economy.credits || 0;
-        storage += e.components.economy.refineryStorage || 0;
-        maxStorage += e.components.economy.maxStorage || 0;
-        cells += e.components.economy.cells ?? 0;
-        mined += e.components.economy.minedTotal ?? 0;
-      }
+  // Delivered Shard per second, sampled once per sim second so pause and game speed
+  // cannot distort it.
+  const minedSamples: number[] = [];
+  let sampledSecond = -1;
+  function income(): number {
+    const second = Math.floor(simState.tick / SIM_TICK_RATE);
+    if (second !== sampledSecond) {
+      sampledSecond = second;
+      // A lost refinery takes its tally with it.
+      if (own.mined < (minedSamples[minedSamples.length - 1] ?? 0)) minedSamples.length = 0;
+      minedSamples.push(own.mined);
+      if (minedSamples.length > INCOME_WINDOW) minedSamples.shift();
     }
-    return found ? { credits, storage, maxStorage, cells, mined } : null;
+    const n = minedSamples.length - 1;
+    return n < 1 ? 0 : (minedSamples[n]! - minedSamples[0]!) / n;
   }
 
-  function getPowerStatus(): { supply: number; demand: number; powered: boolean } {
-    let supply = 0;
-    let demand = 0;
-
-    for (const e of simState.store.all()) {
-      const power = e.components.power;
-      if (power) {
-        supply += power.powerSupply;
-        demand += power.powerDemand;
-      }
+  /** What the producers of `faction` are doing about `unitId`. */
+  function getProducer(faction: string, unitId: string): { queued: number; progress: number; current: boolean } | null {
+    let found = false, queued = 0, busy = 0, progress = 0;
+    for (const e of own.producers) {
+      if (e.components.faction?.faction !== faction) continue;
+      found = true;
+      const p = e.components.production!;
+      for (const q of p.queue) if (q === unitId) queued += 1;
+      if (p.current === unitId) { busy += 1; progress = Math.max(progress, p.progress); }
     }
-
-    return { supply, demand, powered: supply >= demand };
+    return found ? { queued: queued + Math.max(0, busy - 1), progress, current: busy > 0 } : null;
   }
 
-  // A player producer building's live production state, looked up by its faction id
-  // ('barracks' → combat units, 'refinery' → Harvesters). Drives the build-button
-  // progress fill + queue count for whichever unit that building makes.
-  function getProducer(faction: string, unitId: string): { queue: readonly string[]; progress: number; current: string | null } | null {
-    const producers = simState.store.all().filter(e => e.components.faction?.team === viewerTeam
-      && e.components.faction.faction === faction && e.components.production);
-    if (!producers.length) return null;
-    const active = producers.map(e => e.components.production!).filter(p => p.current === unitId)
-      .sort((a, b) => b.progress - a.progress);
-    return {
-      queue: producers.flatMap(e => e.components.production!.queue)
-        .concat(active.slice(1).map(() => unitId)),
-      progress: active[0]?.progress ?? 0,
-      current: active[0]?.current ?? null,
-    };
-  }
-
-  function drawBox(x: number, y: number, width: number, height: number, color: string): void {
+  // ── Drawing primitives ─────────────────────────────────────────────────────
+  function text(s: string, x: number, y: number, face: string, color: string, align: CanvasTextAlign = 'left', maxWidth?: number): void {
+    context.font = face;
     context.fillStyle = color;
-    context.fillRect(x, y, width, height);
+    context.textAlign = align;
+    if (maxWidth === undefined) context.fillText(s, x, y); else context.fillText(s, x, y, maxWidth);
   }
-
-  function drawText(text: string, x: number, y: number, color: string = COLORS.text): void {
+  function fill(x: number, y: number, w: number, h: number, color: string, alpha = 1): void {
+    context.globalAlpha = alpha;
     context.fillStyle = color;
-    context.font = '14px monospace';
-    context.textBaseline = 'top';
-    context.fillText(text, x, y);
+    context.fillRect(x, y, w, h);
+    context.globalAlpha = 1;
+  }
+  function outline(x: number, y: number, w: number, h: number, color: string, alpha = 1): void {
+    context.globalAlpha = alpha;
+    context.strokeStyle = color;
+    context.lineWidth = 1;
+    context.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+    context.globalAlpha = 1;
+  }
+  function gem(x: number, y: number, r: number, light: string, dark: string): void {
+    context.fillStyle = light;
+    context.beginPath(); context.moveTo(x, y - r); context.lineTo(x + r * 0.8, y); context.lineTo(x, y + r); context.lineTo(x - r * 0.8, y); context.fill();
+    context.fillStyle = dark;
+    context.beginPath(); context.moveTo(x, y - r * 0.35); context.lineTo(x + r * 0.8, y); context.lineTo(x, y + r); context.fill();
+  }
+  function hex(x: number, y: number, r: number, color: string): void {
+    context.strokeStyle = color; context.lineWidth = r * 0.36;
+    context.beginPath();
+    for (let i = 0; i < 6; i++) context.lineTo(x + Math.cos(i * Math.PI / 3 + Math.PI / 6) * r, y + Math.sin(i * Math.PI / 3 + Math.PI / 6) * r);
+    context.closePath(); context.stroke();
+  }
+  /** Price with the Shard and cell symbols; returns the x after it. */
+  function price(cost: number, cells: number, x: number, y: number, color: string, cellColor: string): number {
+    gem(x + 3, y + 5, 4.5, color, color === INK.gold ? '#c98a2c' : color);
+    text(String(cost), x + 9, y, font(12), color);
+    let end = x + 9 + context.measureText(String(cost)).width;
+    if (cells > 0) {
+      hex(end + 10, y + 5, 3.6, cellColor);
+      text(String(cells), end + 16, y, font(12), cellColor);
+      end += 16 + context.measureText(String(cells)).width;
+    }
+    return end;
   }
 
-  function drawProgressBar(x: number, y: number, width: number, value: number, max: number, color: string): void {
-    const pct = Math.min(1, Math.max(0, value / max));
-    const barWidth = Math.floor(width * pct);
-
-    // Background
-    context.fillStyle = 'rgba(255, 255, 255, 0.2)';
-    context.fillRect(x, y, width, 12);
-
-    // Progress
-    context.fillStyle = color;
-    context.fillRect(x, y, barWidth, 12);
-
-    // Text
-    context.fillStyle = '#ffffff';
-    context.font = '12px monospace';
-    context.textBaseline = 'top';
-    context.fillText(`${Math.floor(value)} / ${max}`, x + 5, y + 1);
-  }
-
-  // Baked HUD panel fill (Obsidian Bloom): a fine-scale shatterFacet field baked to
-  // an offscreen canvas at UI init / whenever the panel size actually changes —
-  // NOT per-frame (RENDER-COST DISCIPLINE). draw() just blits + clips it every frame.
-  let panelTexture: HTMLCanvasElement | null = null;
-  let panelTextureKey = '';
-  function panelFillTexture(w: number, h: number): HTMLCanvasElement {
-    const key = `${Math.round(w)}x${Math.round(h)}`;
-    if (panelTexture && panelTextureKey === key) return panelTexture;
+  // The panel's metalwork is baked at display resolution and blitted: nothing in it
+  // changes until the window does.
+  let chrome: HTMLCanvasElement | null = null;
+  let chromeKey = '';
+  function chromeFor(w: number, h: number, ratio: number): HTMLCanvasElement {
+    const key = `${w}|${Math.round(h)}|${ratio.toFixed(3)}`;
+    if (chrome && chromeKey === key) return chrome;
     const cv = document.createElement('canvas');
-    const lw = Math.max(1, Math.round(w)), lh = Math.max(1, Math.round(h));
-    // Baked at 2×: the panel now renders on real display pixels.
-    cv.width = lw * 2; cv.height = lh * 2;
+    cv.width = Math.ceil(w * ratio); cv.height = Math.ceil(h * ratio);
     const c = cv.getContext('2d') as CanvasRenderingContext2D;
-    c.scale(2, 2);
-    c.fillStyle = '#0e1015'; c.fillRect(0, 0, lw, lh);
-    shatterFacetRect(c, 0, 0, lw, lh, {
-      seed: hashStr(`hud-panel|${key}`), facetScale: 48, baseColor: '#17202b', valueJitter: 0.025, jitter: 0.4,
-    });
-    panelTexture = cv; panelTextureKey = key;
+    c.scale(cv.width / w, cv.height / h);
+    chamferedRectPath(c, 0.5, 0.5, w - 1, h - 1, 11);
+    c.save();
+    c.clip();
+    const steel = c.createLinearGradient(0, 0, w, h);
+    steel.addColorStop(0, '#1d2632'); steel.addColorStop(0.35, '#121922'); steel.addColorStop(1, '#0b0f16');
+    c.fillStyle = steel; c.fillRect(0, 0, w, h);
+    for (let y = 0; y < h; y += 1.5) { // brushed grain
+      c.fillStyle = `rgba(190,215,240,${(0.006 + 0.022 * Math.abs(Math.sin(y * 12.9898) * 43758.5453 % 1)).toFixed(3)})`;
+      c.fillRect(0, y, w, 0.75);
+    }
+    const plate = c.createLinearGradient(0, 0, w, 0);
+    plate.addColorStop(0, accent); plate.addColorStop(1, 'rgba(20,28,38,0)');
+    c.globalAlpha = 0.42; c.fillStyle = plate; c.fillRect(0, 0, w, 21); c.globalAlpha = 1;
+    c.fillStyle = 'rgba(255,255,255,0.1)'; c.fillRect(0, 1, w, 1);
+    c.fillStyle = 'rgba(0,0,0,0.55)'; c.fillRect(0, 21, w, 1);
+    // Recessed wells: readouts above, build rows below.
+    for (const [y0, y1] of [[24, 114], [143, h - 74]] as const) {
+      c.fillStyle = 'rgba(3,5,9,0.5)'; c.fillRect(5, y0, w - 10, y1 - y0);
+      c.fillStyle = 'rgba(0,0,0,0.6)'; c.fillRect(5, y0, w - 10, 1);
+      c.fillStyle = 'rgba(200,225,245,0.09)'; c.fillRect(5, y1 - 1, w - 10, 1);
+    }
+    for (const [x, y] of [[w - 9, 11], [9, h - 9], [w - 9, h - 9]] as const) {
+      c.fillStyle = 'rgba(0,0,0,0.7)'; c.beginPath(); c.arc(x, y + 0.6, 2.2, 0, 7); c.fill();
+      c.fillStyle = 'rgba(180,200,220,0.5)'; c.beginPath(); c.arc(x, y, 1.6, 0, 7); c.fill();
+    }
+    c.restore();
+    chamferedRectPath(c, 0.75, 0.75, w - 1.5, h - 1.5, 11);
+    c.strokeStyle = 'rgba(170,200,225,0.5)'; c.lineWidth = 1.2; c.stroke();
+    chrome = cv; chromeKey = key;
     return cv;
   }
 
-  // Chamfered chrome frame (Obsidian Bloom HUD chrome: 45°-cut corners, no
-  // rounding, a baked facet fill, a #e8ecf2 chrome-bevel stroke) — replaces the
-  // old flat beveled rect panel.
-  function drawPanel(x: number, y: number, w: number, h: number): void {
-    context.save();
-    chamferedRectPath(context, x, y, w, h, 12);
-    context.clip();
-    context.drawImage(panelFillTexture(w, h), x, y, w, h);
-    context.fillStyle = 'rgba(6,7,10,0.32)'; // depth wash so text stays legible over the facets
-    context.fillRect(x, y, w, h);
-    context.restore();
-    context.save();
-    chamferedRectPath(context, x, y, w, h, 12);
-    context.strokeStyle = '#e8ecf2';
-    context.lineWidth = 1.25;
-    context.globalAlpha = 0.55;
-    context.stroke();
-    context.restore();
-    context.fillStyle = 'rgba(255,255,255,0.08)';   // top highlight
-    context.fillRect(x + 12, y + 1, w - 24, 1);
-    context.fillStyle = 'rgba(0,0,0,0.35)';          // bottom shadow
-    context.fillRect(x + 12, y + h - 2, w - 24, 1);
+  // Build pictures. Each is composed once per size and team paint, and again if a
+  // better sheet has streamed in since.
+  const cameos = new Map<string, HTMLCanvasElement>();
+  let cameoSheets = -1, cameoRatio = 0;
+  function cameo(kind: string, building: boolean, x: number, y: number, w: number, h: number, alpha = 1): void {
+    const sheets = sprites.loadedSheetCount(), ratio = stage.metrics().backingW / stage.w;
+    if (sheets !== cameoSheets || ratio !== cameoRatio) { cameos.clear(); cameoSheets = sheets; cameoRatio = ratio; }
+    const key = `${kind}|${building ? 1 : 0}|${w}`;
+    let cv = cameos.get(key);
+    if (!cv) {
+      cv = document.createElement('canvas');
+      cv.width = Math.ceil(w * ratio); cv.height = Math.ceil(h * ratio);
+      const c = cv.getContext('2d') as CanvasRenderingContext2D;
+      c.scale(cv.width / w, cv.height / h);
+      const g = c.createRadialGradient(w / 2, h * 0.35, 1, w / 2, h / 2, w * 0.62);
+      g.addColorStop(0, '#6f8198'); g.addColorStop(0.6, '#3a485a'); g.addColorStop(1, '#1b2430');
+      c.fillStyle = g; c.fillRect(0, 0, w, h);
+      const size = Math.min(w, h * 1.28);
+      sprites.drawIcon(c, kind, viewerTeam, building, w / 2, h / 2, size);
+      // The sheets are lit for the battlefield; at this size they need more light.
+      c.globalCompositeOperation = 'lighter'; c.globalAlpha = 0.45;
+      sprites.drawIcon(c, kind, viewerTeam, building, w / 2, h / 2, size);
+      c.globalCompositeOperation = 'source-over'; c.globalAlpha = 1;
+      c.strokeStyle = 'rgba(0,0,0,0.6)'; c.lineWidth = 1; c.strokeRect(0.5, 0.5, w - 1, h - 1);
+      cameos.set(key, cv);
+    }
+    context.globalAlpha = alpha;
+    context.drawImage(cv, x, y, w, h);
+    context.globalAlpha = 1;
+  }
+
+  const rects: { action: BuildAction; x: number; y: number; w: number; h: number; enabled: boolean; denyReason?: DenyReason }[] = [];
+
+  function keyChip(key: string, x: number, y: number, on: boolean): void {
+    fill(x, y, 13, 13, on ? accent : '#3a424d', on ? 0.9 : 0.6);
+    text(key, x + 6.5, y + 1.5, font(11, 700), on ? '#081018' : '#9aa5b1', 'center');
+  }
+
+  interface RowView {
+    kind: string; building: boolean; name: string; key?: string;
+    on: boolean; hovered: boolean;
+    /** 0-100 while in production. */
+    progress: number;
+    queued: number;
+    glow?: string;
+  }
+  const CAMEO_W = 38;
+  /** Plate, picture, name, key and production state. The caller writes the second line. */
+  function drawRow(r: RowView, x: number, y: number, w: number, h: number): void {
+    const tone = r.glow ?? accent;
+    fill(x, y, w, h, r.on ? '#22303f' : '#161c25', r.on ? 0.95 : 0.8);
+    if (r.on) fill(x, y, w, h / 2, '#ffffff', r.hovered ? 0.11 : 0.045);
+    if (r.hovered && r.on) fill(x, y, w, h, tone, 0.16);
+    cameo(r.kind, r.building, x + 1, y + 1, CAMEO_W, h - 2, r.on || r.progress > 0 ? 1 : 0.5);
+    if (r.progress > 0) {
+      // Westwood's clock: the shade sweeps off the picture as the item completes.
+      context.save();
+      context.beginPath(); context.rect(x + 1, y + 1, CAMEO_W, h - 2); context.clip();
+      const cx = x + 1 + CAMEO_W / 2, cy = y + h / 2;
+      context.fillStyle = 'rgba(4,8,14,0.68)';
+      context.beginPath(); context.moveTo(cx, cy);
+      context.arc(cx, cy, 30, -Math.PI / 2 + (r.progress / 100) * Math.PI * 2, Math.PI * 1.5);
+      context.closePath(); context.fill();
+      context.restore();
+      text(`${r.progress}%`, cx, cy - 6, font(13, 700), '#ffffff', 'center');
+      fill(x + CAMEO_W + 1, y + h - 3, w - CAMEO_W - 2, 2, '#000000', 0.5);
+      fill(x + CAMEO_W + 1, y + h - 3, (w - CAMEO_W - 2) * r.progress / 100, 2, INK.good);
+    }
+    outline(x, y, w, h, r.progress > 0 ? INK.good : r.on ? tone : '#3a4552', r.hovered ? 1 : r.on ? 0.5 : 0.6);
+    text(r.name, x + CAMEO_W + 6, y + 2, font(14, 600), r.on || r.progress > 0 ? INK.text : '#8a95a2', 'left', w - CAMEO_W - (r.key ? 26 : 10));
+    if (r.key) keyChip(r.key, x + w - 16, y + 3, r.on);
+    if (r.queued > 0) text(`×${r.queued}`, x + w - 4, y + h - 14, font(13, 700), INK.gold, 'right');
+  }
+
+  /** One-line command plate: repair, sell, strike, abilities. */
+  function drawPlate(action: BuildAction, label: string, right: string, x: number, y: number, w: number, h: number, tone: string, on: boolean, filled = 0, denyReason?: DenyReason): void {
+    rects.push({ action, x, y, w, h, enabled: on, denyReason });
+    fill(x, y, w, h, '#161c25', 0.9);
+    fill(x, y, w, h, tone, on ? 0.2 : 0.05);
+    if (filled > 0) fill(x, y, w * Math.min(1, filled), h, tone, 0.18);
+    fill(x, y, 3, h, tone, on ? 1 : 0.35);
+    outline(x, y, w, h, tone, on ? 0.75 : 0.3);
+    context.font = font(12, 600);
+    const rw = right ? context.measureText(right).width + 8 : 0;
+    text(label, x + 9, y + h / 2 - 6, font(13, 700), on ? INK.text : '#8a95a2', 'left', w - 16 - rw);
+    if (right) text(right, x + w - 6, y + h / 2 - 5.5, font(12, 600), on ? tone : '#8a95a2', 'right');
+  }
+
+  function drawMeter(label: string, y: number, x: number, ratio: number, color: string, value: string): void {
+    text(label, x, y - 1.5, font(10, 600), INK.dim);
+    const bx = x + 48, bw = 63;
+    fill(bx, y, bw, 7, '#000000', 0.6);
+    const on = Math.round(Math.max(0, Math.min(1, ratio)) * 16);
+    context.fillStyle = color;
+    for (let i = 0; i < on; i++) context.fillRect(bx + 1 + i * 3.85, y + 1, 3, 5);
+    text(value, x + 164, y - 2.5, font(11, 600), INK.soft, 'right', 50);
   }
 
   // RA's sidebar scroll arrows. Returns the new y cursor. Draws nothing when the tab
@@ -269,70 +389,27 @@ export function makeHUD(cfg: HUDConfig): {
       const x = px + 8 + i * (half + 6);
       const canGo = dir === 'prev' ? page > 0 : page < pages - 1;
       rects.push({ action: `page:${tab}:${dir}`, x, y: by, w: half, h, enabled: canGo });
-      context.fillStyle = canGo ? 'rgba(0,229,255,0.14)' : 'rgba(60,64,72,0.18)';
-      context.fillRect(x, by, half, h);
-      context.strokeStyle = canGo ? '#00e5ff' : '#3a4a5a';
-      context.strokeRect(x + 0.5, by + 0.5, half - 1, h - 1);
-      context.fillStyle = canGo ? '#00e5ff' : '#5c636d';
-      context.font = 'bold 11px monospace'; context.textBaseline = 'top';
-      context.fillText(dir === 'prev' ? '▲ PREV' : 'NEXT ▼', x + 8, by + 5);
+      fill(x, by, half, h, canGo ? accent : '#2a323c', canGo ? 0.18 : 0.5);
+      outline(x, by, half, h, canGo ? accent : '#3a4552', 0.7);
+      const cx = x + (i ? half - 12 : 12), cy = by + h / 2, s = i ? 1 : -1;
+      context.fillStyle = canGo ? accent : '#5c6672';
+      context.beginPath(); context.moveTo(cx - 5, cy - 2.5 * s); context.lineTo(cx + 5, cy - 2.5 * s); context.lineTo(cx, cy + 3.5 * s); context.fill();
+      text(i ? `NEXT  ${page + 1}/${pages}` : 'PREV', x + (i ? half - 22 : 22), by + 4, font(12, 700), canGo ? INK.text : '#6b7682', i ? 'right' : 'left');
     }
-    context.fillStyle = '#8fa3b8'; context.font = '9px monospace';
-    context.fillText(`${page + 1}/${pages}`, px + 8 + bw - 22, by + 6);
     return by + h + 4;
   }
 
-  // XP-1: the viewer's HQ tech state (tier + in-flight upgrade) from tech components.
-  function getTech(): { tier: number; upgradingTo: number | null; ticksLeft: number } {
-    let best: { tier: number; upgradingTo: number | null; ticksLeft: number } | null = null;
-    for (const e of simState.store.all()) {
-      if (e.components.faction?.team !== viewerTeam || !e.components.tech) continue;
-      if (!best || e.components.tech.tier > best.tier) best = e.components.tech;
-    }
-    return best ?? { tier: 1, upgradingTo: null, ticksLeft: 0 };
-  }
-
-  // Clickable C&C-style build button. Records its rect (+ enabled) for hit-testing.
-  // `progress` 0-100 = the item currently building (draws a fill); `queued` = how many
-  // more of it are waiting.
-  const rects: { action: BuildAction; x: number; y: number; w: number; h: number; enabled: boolean; denyReason?: DenyReason }[] = [];
-  interface ButtonView { id: string; key: string; name: string; cost: number; kind: 'build' | 'train'; cellCost?: number }
-  function drawBuildButton(item: ButtonView, x: number, y: number, w: number, h: number, enabled: boolean, hovered: boolean, progress: number, queued: number, powerWarn = false, denyReason?: DenyReason): void {
-    rects.push({ action: `${item.kind}:${item.id}`, x, y, w, h, enabled, denyReason });
-    context.fillStyle = !enabled ? 'rgba(70,72,82,0.20)' : hovered ? 'rgba(74,144,226,0.50)' : 'rgba(74,144,226,0.22)';
-    context.fillRect(x, y, w, h);
-    // Production fill: a green wash sweeping left→right as the unit builds.
-    if (progress > 0) {
-      context.fillStyle = 'rgba(76,175,80,0.40)';
-      context.fillRect(x, y, Math.floor((w * progress) / 100), h);
-    }
-    context.strokeStyle = !enabled ? '#3a3d46' : (progress > 0 ? COLORS.success : hovered ? '#8fd6ff' : '#4a6a8a');
-    context.lineWidth = 1; context.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
-    // hotkey chip (not every item has a key; an empty chip just looks broken)
-    context.font = 'bold 13px monospace'; context.textBaseline = 'top';
-    if (item.key) {
-      context.fillStyle = enabled ? COLORS.highlight : '#4a4a52';
-      context.fillRect(x + 5, y + 6, 18, 18);
-      context.fillStyle = enabled ? '#0e1014' : '#2a2a30';
-      context.fillText(item.key, x + 10, y + 9);
-    }
-    // name + cost
-    context.font = '13px monospace';
-    context.fillStyle = enabled ? COLORS.text : '#6d6d75';
-    context.fillText(item.name, x + 30, y + 9);
-    context.font = '12px monospace';
-    context.fillStyle = enabled ? '#ffd34a' : '#6d6d75';
-    if (powerWarn) {
-      // Predictive low-power warning: this build would exceed supply → it will idle
-      // until a Power Node goes up. Amber, so the player learns BEFORE spending.
-      context.fillStyle = '#ffb04a';
-      context.fillText(`⚡◈${item.cost}`, x + w - 52, y + 9);
-    } else {
-      context.fillText(`◈${item.cost}`, x + w - 44, y + 9);
-    }
-    // Building/queue badge on the right.
-    if (progress > 0) { context.fillStyle = COLORS.success; context.font = 'bold 11px monospace'; context.fillText(`${progress}%`, x + w - 30, y + 9); }
-    if (queued > 0) { context.fillStyle = COLORS.text; context.font = 'bold 12px monospace'; context.fillText(`×${queued}`, x + w - 16, y + 9); }
+  let shownCredits = -1;
+  /** The full name where it fits the row, else the data's short one. Not kept until the
+   *  face has loaded, since the fallback measures wider. */
+  const fitted = new Map<string, string>();
+  function labelFor(item: MenuItem): string {
+    const hit = fitted.get(item.action);
+    if (hit !== undefined) return hit;
+    context.font = font(14, 600);
+    const label = context.measureText(item.fullName).width <= 168 - CAMEO_W - (item.hotkey ? 26 : 10) ? item.fullName : item.name.replace(/^☢ /, '');
+    if (document.fonts.check(font(14, 600))) fitted.set(item.action, label);
+    return label;
   }
 
   return {
@@ -385,157 +462,87 @@ export function makeHUD(cfg: HUDConfig): {
       // World labels and objective pointers change alignment; HUD coordinates
       // are left-anchored and must not inherit that drawing state.
       context.textAlign = 'left';
-      context.textBaseline = 'alphabetic';
+      context.textBaseline = 'top';
       rects.length = 0; // rebuild the clickable rects each frame
-      const harvester = getHarvester();
-      const refinery = getRefinery();
-      const power = getPowerStatus();
-      const credits = refinery ? Math.floor(refinery.credits) : 0;
+      survey();
+      const credits = Math.floor(own.credits);
+      const now = Date.now();
 
       // ── Right-edge command panel ────────────────────────────────────────────
       const pw = PANEL_W;
       const px = stage.w - pw - PANEL_PAD;
       const py = PANEL_Y;
       const ph = panelHeight(); // classic: 8 build rows + pager + action rows + footer
-      drawPanel(px, py, pw, ph);
+      const tech = own.tech ?? { tier: 1, upgradingTo: null, ticksLeft: 0 };
+      context.drawImage(chromeFor(pw, ph, stage.metrics().backingW / stage.w), px, py, pw, ph);
 
-      // Title bar.
-      drawBox(px + 1, py + 1, pw - 2, 20, 'rgba(74,144,226,0.35)');
-      context.fillStyle = COLORS.text;
-      context.font = 'bold 13px monospace';
-      context.textBaseline = 'top';
-      context.fillText('COMMAND', px + 10, py + 5);
+      text('COMMAND', px + 10, py + 4, font(14, 700), INK.text);
+      text(cfg.isMuted?.() ? `MUTED · TIER ${tech.tier}` : `TIER ${tech.tier}`, px + pw - 18, py + 5, font(12, 600), INK.soft, 'right');
 
-      // Credits (large).
-      context.fillStyle = '#ffd34a';
-      context.font = 'bold 20px monospace';
-      context.fillText(`◈ ${credits}`, px + 10, py + 28);
+      // Credits roll to their new value, so spending and deliveries are both felt.
+      const gap = credits - shownCredits;
+      shownCredits = shownCredits < 0 || Math.abs(gap) < 2 ? credits : shownCredits + Math.sign(gap) * Math.max(1, Math.abs(gap) * 0.16);
+      gem(px + 17, py + 37, 9, '#ffe39c', '#d99a35');
+      text(String(Math.round(shownCredits)), px + 29, py + 26, font(25, 700), gap < -1 ? '#ffb37a' : INK.gold);
+      hex(px + 136, py + 38, 6, '#7dd3fc');
+      text(String(own.cells), px + 147, py + 30, font(17, 700), '#a9e3ff');
+      const rate = income();
+      text(rate > 0 ? `+${rate.toFixed(rate < 10 ? 1 : 0)} per second` : 'no Shard coming in', px + 10, py + 50, font(11, 600), rate > 0 ? INK.good : INK.dim);
+      if (cfg.isStorm?.()) text('SHARDSTORM', px + pw - 10, py + 50, font(11, 700), Math.sin(now / 160) > -0.3 ? INK.violet : '#7f6aa8', 'right');
 
-      // Income estimate (small, under the credits): how fast the viewer's harvesters
-      // are expected to deliver, in credits/s. Derived from live cargo only — the
-      // same numbers the cargo bar shows, never a sim-side stat.
-      if (harvester) {
-        const cycleSeconds = HARVEST_CYCLE_SECONDS;
-        const rate = harvester.capacity > 0
-          ? harvester.capacity / cycleSeconds
-          : 0;
-        context.fillStyle = '#a8b8c8';
-        context.font = 'bold 11px monospace';
-        context.fillText(`≈ ${rate.toFixed(1)}/s harvest`, px + 10, py + 50);
+      const lowPower = own.supply < own.demand;
+      let my = py + 66;
+      drawMeter('POWER', my, px + 10, own.supply > 0 ? 1 - own.demand / own.supply * 0.999 : 0,
+        own.demand * 1.25 > own.supply ? INK.gold : INK.good, `${own.supply}/${own.demand}`);
+      if (lowPower && Math.sin(now / 200) > -0.2) {
+        fill(px + 58, py + 65, 63, 9, '#7a1f16', 0.95);
+        text('LOW POWER', px + 89.5, py + 64, font(10, 700), '#ffd2c8', 'center');
       }
-
-      // Sine-pulsed amber divider (Obsidian Bloom HUD chrome): a thin glowing rule
-      // under the resource readout, contextual amber — the ONE new pulse element,
-      // reusing the legacy #ffcf4a token untouched elsewhere in this file.
-      {
-        const pulse = 0.5 + 0.5 * Math.sin(Date.now() / 900);
-        context.save();
-        context.strokeStyle = '#ffcf4a';
-        context.globalAlpha = 0.35 + pulse * 0.35;
-        context.shadowColor = '#ffcf4a';
-        context.shadowBlur = 3 + pulse * 3;
-        context.lineWidth = 1;
-        context.beginPath();
-        context.moveTo(px + 8, py + 42);
-        context.lineTo(px + pw - 8, py + 42);
-        context.stroke();
-        context.restore();
+      if (own.refineries) {
+        const full = own.storage >= own.maxStorage;
+        drawMeter('STORE', my += 12, px + 10, own.storage / Math.max(1, own.maxStorage), full ? INK.bad : INK.gold, `${Math.floor(own.storage)}/${own.maxStorage}`);
       }
-      // Cells (XP-2): the elite-systems charges.
-      context.fillStyle = '#7dd3fc';
-      context.font = 'bold 13px monospace';
-      context.fillText(`⬡ ${refinery?.cells ?? 0}`, px + 128, py + 33);
+      if (own.harvesters) {
+        const hold = cargoCapacity * own.harvesters;
+        drawMeter('CARGO', my += 12, px + 10, own.cargo / hold, INK.cyan, `${Math.floor(own.cargo)}/${hold}`);
+      }
       // Resonance (XP-2): how hard the planet is watching YOU (fills per 3000 mined).
-      const resPct = Math.min(1, ((refinery?.mined ?? 0) % 3000) / 3000);
-      context.fillStyle = 'rgba(201,166,255,0.25)';
-      context.fillRect(px + 10, py + 50, 106, 3);
-      context.fillStyle = '#c9a6ff';
-      context.fillRect(px + 10, py + 50, Math.floor(106 * resPct), 3);
-      // Shardstorm chip (XP-5).
-      if (cfg.isStorm?.()) {
-        context.fillStyle = '#c9a6ff'; context.font = 'bold 11px monospace';
-        context.fillText('⛈ STORM', px + 122, py + 46);
-      }
+      const resonance = (own.mined % 3000) / 3000;
+      drawMeter('RESONANCE', my + 12, px + 10, resonance, INK.violet, `${Math.floor(resonance * 100)}%`);
 
-      // Power lamp.
-      const powerColor = power.powered ? COLORS.powerOk : COLORS.powerLow;
-      context.fillStyle = powerColor;
-      context.beginPath();
-      context.arc(px + 16, py + 62, 5, 0, Math.PI * 2);
-      context.fill();
-      drawText(`POWER ${power.powered ? 'OK' : 'LOW'}  ${power.supply}/${power.demand}`, px + 28, py + 56, powerColor);
-
-      // Cargo + storage bars.
-      if (harvester) {
-        drawText('Cargo', px + 10, py + 78);
-        drawProgressBar(px + 60, py + 76, 106, harvester.cargo, harvester.capacity,
-          harvester.cargo >= harvester.capacity ? COLORS.warning : COLORS.success);
-      }
-      if (refinery) {
-        drawText('Store', px + 10, py + 98);
-        drawProgressBar(px + 60, py + 96, 106, refinery.storage, refinery.maxStorage,
-          refinery.storage >= refinery.maxStorage ? COLORS.warning : COLORS.success);
-      }
-
-      // Build menu (XP-1): two tabs — STRUCT / UNITS — + the HQ upgrade row.
       const hover = cfg.getHover?.() ?? null;
-      const tech = getTech();
+      const over = (x: number, y: number, w: number, h: number): boolean =>
+        !!hover && hover.sx >= x && hover.sx <= x + w && hover.sy >= y && hover.sy <= y + h;
       const bw = pw - 16;
+      const bx = px + 8;
       // Tab row (4 tabs: BASE / DEF / UNITS / TECH).
       const tabY = py + 118, tabH = 22, tabW = Math.floor(bw / 4) - 3;
-      const TAB_LABEL: Record<string, string> = { base: 'BASE', def: 'DEF', units: 'UNITS', tech: 'TECH' };
-      for (const [i, tab] of (['base', 'def', 'units', 'tech'] as const).entries()) {
-        const tx0 = px + 8 + i * (tabW + 4);
+      for (const [i, [tab, label]] of ([['base', 'BASE'], ['def', 'DEF'], ['units', 'UNITS'], ['tech', 'TECH']] as const).entries()) {
+        const tx0 = bx + i * (tabW + 4);
         const active = activeTab === tab;
         rects.push({ action: `tab:${tab}`, x: tx0, y: tabY, w: tabW, h: tabH, enabled: true });
-        context.fillStyle = active ? 'rgba(0,229,255,0.18)' : 'rgba(20,26,34,0.9)';
-        context.fillRect(tx0, tabY, tabW, tabH);
-        if (active) {
-          // Sine-pulsed faction-glow divider under the active tab (contextual glow).
-          const pulse = 0.5 + 0.5 * Math.sin(Date.now() / 700);
-          context.save();
-          context.strokeStyle = '#00e5ff';
-          context.shadowColor = '#00e5ff';
-          context.shadowBlur = 2 + pulse * 4;
-          context.lineWidth = 1.5;
-          context.beginPath();
-          context.moveTo(tx0 + 2, tabY + tabH - 1);
-          context.lineTo(tx0 + tabW - 2, tabY + tabH - 1);
-          context.stroke();
-          context.restore();
-        }
-        context.strokeStyle = active ? '#00e5ff' : '#3a4a5a';
-        context.strokeRect(tx0 + 0.5, tabY + 0.5, tabW - 1, tabH - 1);
-        context.fillStyle = active ? '#00e5ff' : '#8fa3b8';
-        context.font = 'bold 10px monospace'; context.textBaseline = 'top';
-        context.fillText(TAB_LABEL[tab]!, tx0 + 8, tabY + 6);
+        fill(tx0, tabY, tabW, tabH, active ? accent : '#1a222d', active ? 0.3 : 0.9);
+        if (!active && over(tx0, tabY, tabW, tabH)) fill(tx0, tabY, tabW, tabH, accent, 0.14);
+        outline(tx0, tabY, tabW, tabH, active ? accent : '#46535f', active ? 0.9 : 0.7);
+        if (active) fill(tx0 + 1, tabY + tabH - 3, tabW - 2, 2, accent);
+        text(label, tx0 + tabW / 2, tabY + 5, font(12, 700), active ? '#ffffff' : INK.soft, 'center');
       }
       let by = py + 146;
       // HQ tier row (STRUCT tab): tier readout + the upgrade button.
       if (activeTab === 'base') {
         const step = HQ_UPGRADES.find(u => u.toTier === tech.tier + 1);
         const upgrading = tech.upgradingTo != null;
-        const label = upgrading ? `⬆ UPGRADING… T${tech.upgradingTo}`
-          : step ? `⬆ HQ TIER ${step.toTier}` : 'HQ AT MAX TIER';
         const cost = step?.cost ?? 0;
         const enabled = !upgrading && !!step && credits >= cost;
-        rects.push({ action: 'upgrade:hq', x: px + 8, y: by, w: bw, h: 30, enabled });
-        // Progress fill while upgrading.
-        if (upgrading && step) {
-          const total = (HQ_UPGRADES.find(u => u.toTier === tech.upgradingTo)?.seconds ?? 30) * 20;
-          const pct = Math.max(0, Math.min(1, 1 - tech.ticksLeft / total));
-          context.fillStyle = 'rgba(0,229,255,0.25)';
-          context.fillRect(px + 8, by, Math.floor(bw * pct), 30);
-        }
-        context.strokeStyle = enabled ? '#ffd34d' : '#3a4a5a';
-        context.strokeRect(px + 8.5, by + 0.5, bw - 1, 29);
-        context.fillStyle = enabled ? '#ffd34d' : (upgrading ? '#00e5ff' : '#68727e');
-        context.font = 'bold 12px monospace'; context.textBaseline = 'top';
-        context.fillText(`${label}  T${tech.tier}`, px + 14, by + 4);
-        if (step && !upgrading) { context.font = '11px monospace'; context.fillText(`◈${cost}`, px + bw - 36, by + 4); }
+        rects.push({ action: 'upgrade:hq', x: bx, y: by, w: bw, h: 30, enabled });
+        const total = (HQ_UPGRADES.find(u => u.toTier === tech.upgradingTo)?.seconds ?? 30) * 20;
+        const progress = upgrading ? Math.max(1, Math.min(100, Math.round((1 - tech.ticksLeft / total) * 100))) : 0;
+        drawRow({ kind: 'construction_yard', building: true, name: upgrading ? `Upgrading to Tier ${tech.upgradingTo}` : step ? `HQ to Tier ${step.toTier}` : 'HQ at Max Tier',
+          on: enabled, hovered: over(bx, by, bw, 30), progress, queued: 0, glow: INK.gold }, bx, by, bw, 30);
+        if (step && !upgrading) price(cost, 0, bx + 45, by + 16, credits >= cost ? INK.gold : INK.bad, INK.cyan);
+        else text(upgrading ? `${Math.ceil(tech.ticksLeft / SIM_TICK_RATE)}s left` : 'all technology open', bx + 44, by + 16, font(11, 500), INK.dim);
         by += 34;
       }
-      const fid = cfg.playerFactionId ?? 'concord';
       // TECH tab (economy depth): team-wide Refinements researched at a Processing
       // Plant. PAGED — 13 refinements at 38px overflowed the panel by ~60px and the
       // last entries were unclickable. Prerequisite/tier gates are now REFLECTED here:
@@ -547,10 +554,6 @@ export function makeHUD(cfg: HUDConfig): {
         const done = led?.done ?? [];
         const researching = led?.researching ?? null;
         const busy = researching != null;
-        const hasPlant = [...simState.store.all()].some(e =>
-          e.components.faction?.team === viewerTeam &&
-          e.components.faction?.faction === 'processing_plant' &&
-          (e.components.health?.hp ?? 1) > 0);
         const perPage = 8 + Math.floor((ph - PANEL_MIN_H) / 38);
         const totalPages = Math.max(1, Math.ceil(refs.length / perPage));
         tabPages.tech = totalPages;
@@ -559,51 +562,40 @@ export function makeHUD(cfg: HUDConfig): {
         for (const r of shown) {
           const isDone = done.includes(r.id);
           const isNow = researching === r.id;
-          const affordable = credits >= r.cost && (refinery?.cells ?? 0) >= (r.cells ?? 0);
+          const affordable = credits >= r.cost && own.cells >= (r.cells ?? 0);
           const blocked = cfg.refinementBlocked?.(r) ?? null;
-          const enabled = !isDone && !busy && affordable && hasPlant && !blocked;
+          const enabled = !isDone && !busy && affordable && own.hasPlant && !blocked;
           rects.push({
-            action: `research:${r.id}`, x: px + 8, y: by, w: bw, h: 34, enabled,
+            action: `research:${r.id}`, x: bx, y: by, w: bw, h: 34, enabled,
             denyReason: enabled || isDone ? undefined
               : blocked === 'tier' ? 'tier' : blocked ? 'prereq'
-                : busy ? 'busy' : !hasPlant ? 'prereq' : !affordable ? 'funds' : 'prereq',
+                : busy ? 'busy' : !own.hasPlant ? 'prereq' : !affordable ? 'funds' : 'prereq',
           });
-          if (isNow && led) {
-            const total = Math.max(1, Math.round(r.timeSeconds * SIM_TICK_RATE));
-            const pct = Math.max(0, Math.min(1, 1 - led.ticksLeft / total));
-            context.fillStyle = 'rgba(0,229,255,0.22)'; context.fillRect(px + 8, by, Math.floor(bw * pct), 34);
-          } else if (isDone) {
-            context.fillStyle = 'rgba(80,200,120,0.14)'; context.fillRect(px + 8, by, bw, 34);
-          }
-          context.strokeStyle = isDone ? '#4fc27a' : isNow ? '#00e5ff' : enabled ? '#ffd34d' : '#3a4a5a';
-          context.strokeRect(px + 8.5, by + 0.5, bw - 1, 33);
-          context.fillStyle = isDone ? '#4fc27a' : isNow ? '#00e5ff' : enabled ? '#e6edf3' : '#68727e';
-          context.font = 'bold 11px monospace'; context.textBaseline = 'top';
-          context.fillText(`${isDone ? '✓ ' : ''}${r.name}`.slice(0, 22), px + 14, by + 5);
+          const total = Math.max(1, Math.round(r.timeSeconds * SIM_TICK_RATE));
+          const progress = isNow && led ? Math.max(1, Math.min(100, Math.round((1 - led.ticksLeft / total) * 100))) : 0;
+          const [artKind, artBuilding] = REFINEMENT_ART[r.effect] ?? ['processing_plant', true];
+          drawRow({ kind: artKind, building: artBuilding, name: r.name, on: enabled || isDone, hovered: !isDone && over(bx, by, bw, 34), progress, queued: 0,
+            glow: isDone ? INK.good : undefined }, bx, by, bw, 34);
           const pct = `${Math.round(r.value * 100)}%`;
           const hint = r.effect === 'harvest' ? `+${pct} harvest` : r.effect === 'damage' ? `+${pct} damage`
             : r.effect === 'armor' ? `-${pct} dmg taken` : r.effect === 'range' ? `+${pct} range`
-              : r.effect === 'firepower' ? `+${pct} rate of fire` : r.effect === 'buildTime' ? `-${pct} build time`
+              : r.effect === 'firepower' ? `+${pct} fire rate` : r.effect === 'buildTime' ? `-${pct} build time`
                 : `-${pct} planet aggro`;
-          context.font = '9px monospace';
-          if (isDone) { context.fillStyle = '#4fc27a'; context.fillText(`RESEARCHED · ${hint}`, px + 14, by + 20); }
-          else if (isNow) { context.fillStyle = '#00e5ff'; context.fillText('RESEARCHING…', px + 14, by + 20); }
+          const lx = bx + 44, ly = by + 18, face = font(11, 600);
+          if (isDone) text(`Done · ${hint}`, lx, ly, face, INK.good, 'left', bw - 50);
+          else if (isNow) text('Researching', lx, ly, face, INK.cyan);
           else if (blocked) {
             // Teach WHY it is grey instead of silently swallowing the click.
-            context.fillStyle = '#c9a24a';
-            context.fillText(blocked === 'tier' ? 'needs War Factory + Tech Lab'
-              : blocked === 'faction' ? 'other faction only' : 'needs an earlier refinement', px + 14, by + 20);
+            text(blocked === 'tier' ? 'needs War Factory + Tech Lab'
+              : blocked === 'faction' ? 'other faction only' : 'needs an earlier refinement', lx, ly, face, '#d0a85a', 'left', bw - 50);
           } else {
-            context.fillStyle = affordable ? '#ffd34d' : '#a04a4a';
-            context.fillText(`◈${r.cost}${r.cells ? ` ⬡${r.cells}` : ''}`, px + 14, by + 20);
-            context.fillStyle = '#8fa3b8';
-            context.fillText(hint, px + 92, by + 20);
+            const end = price(r.cost, r.cells ?? 0, lx, ly, credits >= r.cost ? INK.gold : INK.bad, own.cells >= (r.cells ?? 0) ? INK.cyan : INK.bad);
+            text(hint, bx + bw - 5, ly, font(11, 500), INK.dim, 'right', bx + bw - 11 - end);
           }
           by += 38;
         }
         by = drawPager(px, by, bw, 'tech', tabPage.tech, totalPages);
-        context.font = '9px monospace'; context.fillStyle = '#68727e';
-        context.fillText(busy ? 'one refinement at a time' : hasPlant ? 'permanent, team-wide' : 'needs a Processing Plant', px + 14, by + 2);
+        text(busy ? 'One refinement at a time' : own.hasPlant ? 'Permanent, team-wide' : 'Needs a Processing Plant', bx + 4, by, font(11, 500), INK.dim);
       }
       // ── Build rows, GENERATED FROM DATA (Phase C1) ──────────────────────────
       // Was three hardcoded literal arrays that reached 11 of 24 units and 14 of 25
@@ -614,11 +606,13 @@ export function makeHUD(cfg: HUDConfig): {
         : itemsForTab(activeTab as MenuTab, cfg.units ?? [], cfg.structures ?? [], fid);
       const rowsPerPage = ROWS_PER_PAGE + Math.floor((ph - PANEL_MIN_H) / 34);
       const totalPages = pageCount(allItems, rowsPerPage);
-      tabPages[activeTab] = totalPages;
-      if (tabPage[activeTab] >= totalPages) tabPage[activeTab] = 0;
+      if (activeTab !== 'tech') {
+        tabPages[activeTab] = totalPages;
+        if (tabPage[activeTab] >= totalPages) tabPage[activeTab] = 0;
+      }
       const menu = activeTab === 'tech' ? [] : pageOf(allItems, tabPage[activeTab], rowsPerPage);
       const standing = (id: string): boolean => cfg.hasStructure?.(id) ?? false;
-      let tooltipFor: { item: MenuItem; y: number; missing: string[]; tierOk: boolean; shownCost: number } | null = null;
+      let tooltipFor: { item: MenuItem; y: number; missing: string[]; tierOk: boolean; shownCost: number; affordable: boolean } | null = null;
       for (const item of menu) {
         // Producer comes from DATA (`units[].producedBy`) — the same field the sim
         // uses to accept or refuse the queue entry, so the button can never promise
@@ -630,94 +624,46 @@ export function makeHUD(cfg: HUDConfig): {
         const prereqMet = item.kind === 'train' ? !!producer : missing.length === 0;
         const shownCost = item.kind === 'train' ? (cfg.unitCost?.(item.cost) ?? item.cost) : item.cost;
         const itemDemand = item.kind === 'build' ? (cfg.powerDemandOf?.(item.id) ?? 0) : 0;
-        const powerWarn = itemDemand > 0 && power.supply < power.demand + itemDemand;
+        const powerWarn = itemDemand > 0 && own.supply < own.demand + itemDemand;
         const tierOk = item.tier <= tech.tier;
-        const cellsOk = item.cellCost <= (refinery?.cells ?? 0);
+        const cellsOk = item.cellCost <= own.cells;
+        const affordable = credits >= shownCost;
         const job = item.kind === 'build' ? simState.structureBuild.get(viewerTeam) : undefined;
         const jobMine = !!job && job.structureId === item.id;
         const jobReady = jobMine && job.ticksLeft <= 0;
         const busyOther = item.kind === 'build' && !!job && !jobMine;
-        const enabled = jobReady || (credits >= shownCost && prereqMet && tierOk && cellsOk && !busyOther && !jobMine);
-        const hovered = !!hover && hover.sx >= px + 8 && hover.sx <= px + 8 + bw && hover.sy >= by && hover.sy <= by + 30;
-        if (hovered) tooltipFor = { item, y: by, missing, tierOk: (item.tier <= tech.tier), shownCost: item.kind === 'train' ? (cfg.unitCost?.(item.cost) ?? item.cost) : item.cost };
-        const progress = jobMine && !jobReady && job ? Math.round((1 - job.ticksLeft / job.totalTicks) * 100)
-          : producer?.current === item.id ? (producer?.progress ?? 0) : 0;
-        const queued = producer ? producer.queue.filter(q => q === item.id).length : 0;
+        const enabled = jobReady || (affordable && prereqMet && tierOk && cellsOk && !busyOther && !jobMine);
+        const hovered = over(bx, by, bw, 30);
+        if (hovered) tooltipFor = { item, y: by, missing, tierOk, shownCost, affordable };
+        const progress = jobMine && !jobReady && job ? Math.max(1, Math.round((1 - job.ticksLeft / job.totalTicks) * 100))
+          : producer?.current ? Math.max(1, Math.floor(producer.progress)) : 0;
         const denyReason: DenyReason | undefined = enabled ? undefined
           : (busyOther || (jobMine && !jobReady)) ? 'busy'
             : !tierOk ? 'tier' : !prereqMet ? 'prereq' : !cellsOk ? 'cells' : 'funds';
-        drawBuildButton(
-          { id: item.id, key: item.hotkey, name: item.name, cost: shownCost, kind: item.kind, cellCost: item.cellCost },
-          px + 8, by, bw, 30, enabled, hovered, progress, queued, powerWarn, denyReason);
+        rects.push({ action: `${item.kind}:${item.id}`, x: bx, y: by, w: bw, h: 30, enabled, denyReason });
+        drawRow({ kind: item.id, building: item.kind === 'build', name: labelFor(item), key: item.hotkey, on: enabled, hovered, progress,
+          queued: producer?.queued ?? 0, glow: jobReady ? INK.gold : undefined }, bx, by, bw, 30);
+        const lx = bx + 45, ly = by + 16;
         if (jobReady) {
-          const pulse = 0.65 + 0.35 * Math.sin(Date.now() / 180);
-          context.fillStyle = `rgba(255, 231, 122, ${pulse.toFixed(3)})`;
-          context.font = 'bold 13px monospace';
-          context.textBaseline = 'top';
-          context.fillText('READY — click to place', px + 20, by + 8);
+          const pulse = 0.5 + 0.5 * Math.sin(now / 180);
+          fill(bx + CAMEO_W + 2, by + 1, bw - CAMEO_W - 3, 28, INK.gold, 0.1 + pulse * 0.16);
+          text('READY · click to place', lx - 1, ly - 1, font(12, 700), '#fff0c4', 'left', bw - 50);
         } else if (!tierOk) {
-          context.fillStyle = '#c9a24a'; context.font = 'bold 10px monospace';
-          context.fillText(`T${item.tier}`, px + 8 + bw - 70, by + 4);
+          text(`needs HQ Tier ${item.tier}`, lx - 1, ly, font(11, 600), '#d0a85a', 'left', bw - 50);
         } else if (!prereqMet) {
           // Name the MISSING building instead of just greying out — this is the
           // difference between a discoverable tech tree and a wall of dead buttons.
           const need = item.kind === 'train' ? item.producedBy ?? '' : missing[0] ?? '';
-          context.fillStyle = '#c9a24a'; context.font = '9px monospace';
-          context.fillText(`needs ${shortLabel(need)}`.slice(0, 20), px + 8 + bw - 96, by + 19);
-        }
-        if (item.cellCost) {
-          context.fillStyle = cellsOk ? '#7dd3fc' : '#e24a4a'; context.font = 'bold 10px monospace';
-          context.fillText(`⬡${item.cellCost}`, px + 8 + bw - 70, by + 16);
+          text(`needs ${nameOf(need)}`, lx - 1, ly, font(11, 600), '#d0a85a', 'left', bw - 50);
+        } else {
+          const end = price(shownCost, item.cellCost, lx, ly, affordable ? INK.gold : INK.bad, cellsOk ? INK.cyan : INK.bad);
+          // Predictive low-power warning: this build would exceed supply → it will idle
+          // until a Power Node goes up. Shown BEFORE the player spends.
+          if (powerWarn && progress === 0) text('low power', end + 8, ly, font(11, 600), '#ffa94a', 'left', bx + bw - end - 12);
         }
         by += 34;
       }
       if (activeTab !== 'tech') by = drawPager(px, by, bw, activeTab, tabPage[activeTab], totalPages);
-
-      // ── Hover tooltip (WC3 convention, Phase D2) ────────────────────────────
-      // Every build button explains itself on hover: name, cost + build time, a
-      // grey "Requires: …" line when gated, and a one-line purpose. This is how
-      // WC3 answers "what does this building do?" without a manual — and it is
-      // drawn LAST so it sits above every other panel element.
-      if (tooltipFor) {
-        const it = tooltipFor.item;
-        const lines: { text: string; color: string; bold?: boolean }[] = [];
-        lines.push({ text: it.name, color: '#ffd34d', bold: true });
-        const time = `${Math.round(it.buildTimeSeconds)}s`;
-        lines.push({ text: `◈${tooltipFor.shownCost}${it.cellCost ? `  ⬡${it.cellCost}` : ''}  ·  ${time}`, color: '#e6edf3' });
-        if (!tooltipFor.tierOk) lines.push({ text: `Requires: HQ Tier ${it.tier}`, color: '#c9a24a' });
-        for (const m of tooltipFor.missing) lines.push({ text: `Requires: ${shortLabel(m)}`, color: '#c9a24a' });
-        if (it.kind === 'train' && it.producedBy) lines.push({ text: `Trains at: ${shortLabel(it.producedBy)}`, color: '#8fa3b8' });
-        // Word-wrap the purpose line to the tooltip width.
-        const TIP_W = 210;
-        context.font = '11px monospace';
-        if (it.desc) {
-          let line = '';
-          for (const w of it.desc.split(' ')) {
-            const probe = line ? `${line} ${w}` : w;
-            if (context.measureText(probe).width > TIP_W - 20 && line) {
-              lines.push({ text: line, color: '#cfe0ee' });
-              line = w;
-            } else line = probe;
-          }
-          if (line) lines.push({ text: line, color: '#cfe0ee' });
-        }
-        const lineH = 15;
-        const tipH = 12 + lines.length * lineH;
-        const tx0 = px - TIP_W - 6;                       // left of the sidebar
-        const ty0 = Math.max(8, Math.min(tooltipFor.y, stage.h - tipH - 8));
-        context.fillStyle = 'rgba(8,10,16,0.96)';
-        context.fillRect(tx0, ty0, TIP_W, tipH);
-        context.strokeStyle = '#4a6a8a';
-        context.strokeRect(tx0 + 0.5, ty0 + 0.5, TIP_W - 1, tipH - 1);
-        let ly = ty0 + 7;
-        for (const l of lines) {
-          context.font = `${l.bold ? 'bold ' : ''}11px monospace`;
-          context.fillStyle = l.color;
-          context.textBaseline = 'top';
-          context.fillText(l.text, tx0 + 10, ly);
-          ly += lineH;
-        }
-      }
 
       // ── Superweapon charge rows (Phase C3) ──────────────────────────────────
       // One row per standing superweapon: a charge bar while it recharges, a pulsing
@@ -727,22 +673,9 @@ export function makeHUD(cfg: HUDConfig): {
         const charge = simState.superweapons.get(`${viewerTeam}:${sw.id}`);
         if (!charge) continue; // not standing
         const ready = charge.ticksLeft <= 0;
-        rects.push({ action: `superweapon:${sw.id}`, x: px + 8, y: by, w: bw, h: 28, enabled: ready, denyReason: 'busy' });
         const pct = 1 - Math.max(0, charge.ticksLeft) / Math.max(1, charge.totalTicks);
-        context.fillStyle = ready ? 'rgba(255,120,80,0.35)' : 'rgba(0,229,255,0.16)';
-        context.fillRect(px + 8, by, Math.floor(bw * (ready ? 1 : pct)), 28);
-        context.strokeStyle = ready ? '#ff8a5c' : '#3a4a5a';
-        context.strokeRect(px + 8.5, by + 0.5, bw - 1, 27);
-        context.font = 'bold 11px monospace'; context.textBaseline = 'top';
-        if (ready) {
-          const pulse = 0.6 + 0.4 * Math.sin(Date.now() / 200);
-          context.fillStyle = `rgba(255,220,180,${pulse.toFixed(3)})`;
-          context.fillText(`☢ ${sw.superweapon.label} — FIRE`, px + 14, by + 8);
-        } else {
-          context.fillStyle = '#8fd6ff';
-          const secs = Math.ceil(charge.ticksLeft / SIM_TICK_RATE);
-          context.fillText(`☢ ${sw.superweapon.label}  ${secs}s`, px + 14, by + 8);
-        }
+        const tone = ready ? (Math.sin(now / 200) > 0 ? '#ffb27a' : '#ff7a4a') : INK.cyan;
+        drawPlate(`superweapon:${sw.id}`, sw.superweapon.label, ready ? 'FIRE' : `${Math.ceil(charge.ticksLeft / SIM_TICK_RATE)}s`, bx, by, bw, 28, tone, ready, ready ? 1 : pct, 'busy');
         by += 32;
       }
 
@@ -752,125 +685,92 @@ export function makeHUD(cfg: HUDConfig): {
       // 3s-telegraphed orbital splash at the next clicked point (command.ts is
       // unchanged — it always kept the intent).
       if (tech.tier >= 3) {
-        const cellsHave = refinery?.cells ?? 0;
-        const canFire = cellsHave >= 5;
-        rects.push({ action: 'strike:arm', x: px + 8, y: by, w: bw, h: 26, enabled: canFire, denyReason: 'cells' });
-        context.fillStyle = canFire ? 'rgba(201,166,255,0.28)' : 'rgba(70,72,82,0.20)';
-        context.fillRect(px + 8, by, bw, 26);
-        context.strokeStyle = canFire ? '#c9a6ff' : '#3a4a5a';
-        context.strokeRect(px + 8.5, by + 0.5, bw - 1, 25);
-        context.fillStyle = canFire ? '#e8dcff' : '#6d6d75';
-        context.font = 'bold 12px monospace'; context.textBaseline = 'top';
-        context.fillText(`☄ FACTION STRIKE  ⬡5`, px + 16, by + 6);
+        drawPlate('strike:arm', 'FACTION STRIKE', '5 cells', bx, by, bw, 26, INK.violet, own.cells >= 5, 0, 'cells');
         by += 30;
       }
 
       // W4 hero kit: ability bar for the first selected own unit that carries a kit.
-      // When shown it takes the legend's rows at the panel foot (hero controls replace the generic legend).
-      let abilityBarShown = false;
       // Action `ability:<id>[:t]` — the :t suffix tells input.ts the cast needs a point.
-      {
-        let heroDef: UnitDef | null = null; let heroCooldowns: Record<string, number> | null = null;
-        for (const e of simState.store.all()) {
-          if (!e.components.selection?.selected || e.components.faction?.team !== viewerTeam) continue;
-          const d = (cfg.units ?? []).find(u => u.id === e.components.faction?.faction);
-          if (d && d.abilities.length > 0) { heroDef = d; heroCooldowns = e.components.ability?.cooldowns ?? {}; break; }
-        }
-        if (heroDef && heroCooldowns) {
-          abilityBarShown = true;
-          for (const ab of heroDef.abilities) {
-            const ticksLeft = heroCooldowns[ab.id] ?? 0;
-            const ready = ticksLeft <= 0;
-            rects.push({ action: `ability:${ab.id}${ab.targeted ? ':t' : ''}`, x: px + 8, y: by, w: bw, h: 26, enabled: ready });
-            context.fillStyle = ready ? 'rgba(0,229,255,0.22)' : 'rgba(40,48,60,0.35)';
-            context.fillRect(px + 8, by, bw, 26);
-            if (!ready) { // cooldown sweep: the un-swept fraction stays dark
-              const total = Math.max(1, Math.round(ab.cooldownSeconds * SIM_TICK_RATE));
-              context.fillStyle = 'rgba(0,229,255,0.16)';
-              context.fillRect(px + 8, by, bw * (1 - ticksLeft / total), 26);
-            }
-            context.strokeStyle = ready ? '#00e5ff' : '#3a4a5a';
-            context.strokeRect(px + 8.5, by + 0.5, bw - 1, 25);
-            context.fillStyle = ready ? '#d8f6ff' : '#8894a4';
-            context.font = 'bold 12px monospace'; context.textBaseline = 'top';
-            context.fillText(`${ab.key}  ${ab.name}`, px + 16, by + 7);
-            const right = ready ? 'READY' : `${Math.ceil(ticksLeft / SIM_TICK_RATE)}s`;
-            context.font = 'bold 10px monospace'; // long ability names used to run into this label
-            context.fillStyle = ready ? COLORS.success : '#ffe9b0';
-            context.fillText(right, px + 8 + bw - 8 - context.measureText(right).width, by + 7);
-            by += 30;
-          }
-        }
+      for (const ab of own.hero?.abilities ?? []) {
+        const ticksLeft = own.cooldowns[ab.id] ?? 0;
+        const total = Math.max(1, Math.round(ab.cooldownSeconds * SIM_TICK_RATE));
+        drawPlate(`ability:${ab.id}${ab.targeted ? ':t' : ''}`, `${ab.key}  ${ab.name}`, ticksLeft <= 0 ? 'READY' : `${Math.ceil(ticksLeft / SIM_TICK_RATE)}s`,
+          bx, by, bw, 26, INK.cyan, ticksLeft <= 0, ticksLeft <= 0 ? 0 : 1 - ticksLeft / total);
+        by += 30;
       }
 
       // Repair button (FG-2): shown while a damaged player building is selected.
-      let repairTarget: { repairing: boolean } | null = null;
-      for (const e of simState.store.all()) {
-        if (!e.components.selection?.selected) continue;
-        if (e.components.faction?.team !== 'player') continue;
-        const b = e.components.building; const h = e.components.health;
-        if (b && h && h.hp < h.maxHp) { repairTarget = { repairing: !!b.repairing }; break; }
-      }
-      if (repairTarget) {
-        const active = repairTarget.repairing;
-        rects.push({ action: 'repair:toggle', x: px + 8, y: by, w: bw, h: 26, enabled: true });
-        context.fillStyle = active ? 'rgba(76,175,80,0.45)' : 'rgba(226,178,74,0.30)';
-        context.fillRect(px + 8, by, bw, 26);
-        context.strokeStyle = active ? COLORS.success : '#c9a24a';
-        context.strokeRect(px + 8.5, by + 0.5, bw - 1, 25);
-        context.fillStyle = '#ffe9b0';
-        context.font = 'bold 12px monospace'; context.textBaseline = 'top';
-        context.fillText(active ? '🔧 REPAIRING…  (click to stop)' : '🔧 REPAIR  (drains credits)', px + 16, by + 7);
+      if (own.repair) {
+        const active = own.repair.repairing;
+        drawPlate('repair:toggle', active ? 'REPAIRING' : 'REPAIR', active ? 'click to stop' : 'uses credits', bx, by, bw, 26, active ? INK.good : INK.gold, true);
         by += 30;
       }
 
       // Sell button (v0.52, Westwood convention): shown while any own COMPLETED
       // building is selected — demolish for a 50% refund (the last-ditch classic).
-      let sellTarget = false;
-      for (const e of simState.store.all()) {
-        if (!e.components.selection?.selected) continue;
-        if (e.components.faction?.team !== viewerTeam) continue;
-        const b = e.components.building;
-        if (b && (b.buildProgress ?? 100) >= 100) { sellTarget = true; break; }
-      }
-      if (sellTarget) {
-        rects.push({ action: 'sell:selected', x: px + 8, y: by, w: bw, h: 26, enabled: true });
-        context.fillStyle = 'rgba(226,74,74,0.28)';
-        context.fillRect(px + 8, by, bw, 26);
-        context.strokeStyle = '#e24a4a';
-        context.strokeRect(px + 8.5, by + 0.5, bw - 1, 25);
-        context.fillStyle = '#ffc9c9';
-        context.font = 'bold 12px monospace'; context.textBaseline = 'top';
-        context.fillText('$ SELL  (50% refund, demolishes)', px + 16, by + 7);
+      if (own.sellable) {
+        drawPlate('sell:selected', 'SELL', '50% refund', bx, by, bw, 26, INK.bad, true);
+        by += 30;
       }
 
-      // Legend (footer) — yields to the hero ability bar (W4) when one is showing.
-      if (!abilityBarShown) {
-        context.fillStyle = '#8894a4';
-        context.font = '10px monospace';
+      // Legend (footer) — yields when the rows above reach down to it (4 = the last row's gap).
+      if (by - 4 <= py + ph - 68) {
         const keyOf = (id: 'attack' | 'stop' | 'army', fallback: string): string => (cfg.commandKey?.(id) ?? fallback).toUpperCase();
-        const commands = [['attack', `${keyOf('attack', 'a')} ATTACK`], ['stop', `${keyOf('stop', 's')} STOP`], ['army', `${keyOf('army', 'q')} ARMY`]] as const;
-        const selected = simState.store.all().filter(e => e.components.selection?.selected && e.components.faction?.team === viewerTeam).length;
-        for (let i = 0; i < commands.length; i++) {
-          const [id, label] = commands[i]!;
-          const x = px + 8 + i * 57, y = py + ph - 68;
+        for (const [i, [id, fallback, label]] of ([['attack', 'a', 'Attack'], ['stop', 's', 'Stop'], ['army', 'q', 'Army']] as const).entries()) {
+          const x = bx + i * 57, y = py + ph - 68;
           rects.push({ action: `command:${id}`, x, y, w: 54, h: 23, enabled: true });
-          context.fillStyle = '#22364a'; context.fillRect(x, y, 54, 23);
-          context.strokeStyle = '#58758b'; context.strokeRect(x + .5, y + .5, 53, 22);
-          context.fillStyle = '#e0edf5'; context.font = '9px monospace';
-          context.fillText(label, x + 4, y + 8);
+          fill(x, y, 54, 23, '#22303f');
+          fill(x, y, 54, 11, '#ffffff', 0.05);
+          if (over(x, y, 54, 23)) fill(x, y, 54, 23, accent, 0.25);
+          outline(x, y, 54, 23, accent, 0.5);
+          const key = keyOf(id, fallback);
+          text(key, x + 6, y + 5, font(13, 700), accent);
+          text(label, x + 8 + context.measureText(key).width + 2, y + 6, font(12, 600), INK.text, 'left', 34);
         }
-        context.font = '10px monospace'; context.fillStyle = '#a6b8c9';
-        context.fillText(`${selected} selected · Shift adds`, px + 10, py + ph - 40);
-        context.fillText('R order · Shift queues', px + 10, py + ph - 28);
-        context.fillText('Home base · P pause · M mute', px + 10, py + ph - 16);
+        const face = font(11, 500);
+        text(own.selected ? `${own.selected} selected · Shift adds` : 'Drag to select · Shift adds', bx + 2, py + ph - 41, face, INK.soft);
+        text('Right-click orders · Shift queues', bx + 2, py + ph - 29, face, INK.dim, 'left', bw - 4);
+        text('Home base · P pause · M mute', bx + 12, py + ph - 17, face, INK.dim, 'left', bw - 30);
       }
 
       // Overflow warning (below panel, hard to miss).
-      if (refinery && refinery.storage >= refinery.maxStorage) {
-        drawBox(px, py + ph + 4, pw, 20, 'rgba(226,74,74,0.8)');
-        drawText('STORAGE FULL', px + 10, py + ph + 8, '#ffffff');
+      if (own.refineries && own.storage >= own.maxStorage) {
+        fill(px, py + ph + 4, pw, 20, '#a5281c', 0.75 + 0.2 * Math.sin(now / 220));
+        text('STORAGE FULL', px + pw / 2, py + ph + 7, font(13, 700), '#ffffff', 'center');
       }
+
+      // ── Hover tooltip (WC3 convention, Phase D2) ────────────────────────────
+      // Every build button explains itself on hover: picture, cost + build time, what
+      // it still requires, and a one-line purpose. Drawn LAST so it sits above every
+      // other panel element.
+      if (tooltipFor) {
+        const { item: it, missing, tierOk, shownCost, affordable } = tooltipFor;
+        const TIP_W = 226;
+        const lines: { text: string; color: string }[] = [];
+        if (!tierOk) lines.push({ text: `Requires HQ Tier ${it.tier}`, color: '#e0b562' });
+        for (const m of missing) lines.push({ text: `Requires ${nameOf(m)}`, color: '#e0b562' });
+        if (it.kind === 'train' && it.producedBy && !missing.length) lines.push({ text: `Trains at ${nameOf(it.producedBy)}`, color: INK.dim });
+        context.font = font(13, 500);
+        let line = '';
+        for (const w of it.desc.split(' ')) {
+          const probe = line ? `${line} ${w}` : w;
+          if (context.measureText(probe).width > TIP_W - 20 && line) { lines.push({ text: line, color: INK.soft }); line = w; } else line = probe;
+        }
+        if (line) lines.push({ text: line, color: INK.soft });
+        const tipH = 64 + lines.length * 15;
+        const tx0 = px - TIP_W - 6;                       // left of the sidebar
+        const ty0 = Math.max(8, Math.min(tooltipFor.y, stage.h - tipH - 8));
+        chamferedRectPath(context, tx0, ty0, TIP_W, tipH, 8);
+        context.fillStyle = 'rgba(10,14,21,0.96)'; context.fill();
+        context.strokeStyle = accent; context.lineWidth = 1; context.globalAlpha = 0.6; context.stroke(); context.globalAlpha = 1;
+        cameo(it.id, it.kind === 'build', tx0 + 8, ty0 + 8, 62, 44);
+        text(it.fullName, tx0 + 78, ty0 + 9, font(17, 700), INK.text, 'left', TIP_W - 86);
+        const end = price(shownCost, it.cellCost, tx0 + 78, ty0 + 33, affordable ? INK.gold : INK.bad, it.cellCost <= own.cells ? INK.cyan : INK.bad);
+        text(`${Math.round(it.buildTimeSeconds)}s`, end + 12, ty0 + 33, font(12, 600), INK.soft);
+        let ly = ty0 + 58;
+        for (const l of lines) { text(l.text, tx0 + 10, ly, font(13, 500), l.color); ly += 15; }
+      }
+      context.textAlign = 'left';
     },
   };
 }

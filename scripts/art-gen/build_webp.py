@@ -7,7 +7,7 @@ The PNGs stay the editable masters and are excluded from dist by vite.config.ts;
 browser only loads the WebP siblings written here. Re-run after the art changes (the
 outputs are committed, so CI never needs Pillow).
 
-Sprite sheets are delivered on a magenta chroma key. The game used to knock that out
+Older sprite sheets are delivered on a magenta chroma key. The game used to knock that out
 at boot, per pixel on the main thread, with a hard threshold that left pink fringes.
 It is baked here instead: same background classification, plus a despill and a soft
 alpha in a narrow band around each silhouette, so the sheets ship with real alpha.
@@ -107,7 +107,11 @@ def encode(png: Path) -> None:
     rel = png.relative_to(ART).parts[0]
     img = Image.open(png)
     if rel in ("units", "buildings"):
-        resample(key_magenta(img), png).save(out, "WEBP", quality=90, alpha_quality=95, method=6)
+        # Sheets cut by cut_sheets.py already carry real alpha. Keying those again would
+        # eat anything violet, which is every crystal in the game.
+        sidecar = json.loads(png.with_suffix(".json").read_text())
+        keyed = key_magenta(img) if sidecar.get("chromaKey") else img.convert("RGBA")
+        resample(keyed, png).save(out, "WEBP", quality=90, alpha_quality=95, method=6)
     elif rel == "presentation":
         img.convert("RGB").save(out, "WEBP", quality=80, method=6)
     else:
@@ -134,9 +138,11 @@ def main() -> None:
         # Explicit pixel sizes must follow the resample (absent ones derive from the image).
         with Image.open(ART / f"{sheet}.png") as master:
             _, _, scale = sheet_layout(ART / f"{sheet}.png", master.size)
-        for field in ("frameWidth", "frameHeight", "pivotX", "pivotY"):
+        for field in ("frameWidth", "frameHeight", "pivotX", "pivotY", "mountX", "mountY"):
             if field in meta:
                 meta[field] = meta[field] * scale
+        if "rotors" in meta:
+            meta["rotors"] = [[v * scale for v in rotor] for rotor in meta["rotors"]]
         sprites[sheet] = meta
     (ART / "sprites.json").write_text(json.dumps(sprites, separators=(",", ":")))
 

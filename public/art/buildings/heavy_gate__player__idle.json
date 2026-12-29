@@ -1,8 +1,10 @@
 {
   "facings": 1,
-  "frames": 1,
+  "frames": 2,
   "fps": 0,
-  "chromaKey": "#ff00ff",
-  "inGameWidthPx": 44,
+  "glow": true,
+  "inGameWidthPx": 53.12,
+  "pivotX": 88.0,
+  "pivotY": 92.9,
   "image": "heavy_gate__player__idle.png"
 }
