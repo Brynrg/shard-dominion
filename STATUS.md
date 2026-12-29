@@ -7,6 +7,22 @@
 > balance harness (`BALANCE=1 npx vitest run tests/balance/sweep.test.ts`) + the
 > difficulty gate (`BALANCE_DIFFICULTY=1 npx vitest run tests/balance/difficulty.test.ts`).
 
+## Visual overhaul (2026-12-29; in review, not deployed)
+
+View and art only: `src/sim`, `src/loaders` and `data/` are unchanged.
+
+- **Art:** every unit, building, wall, ground texture and effect repainted in one style, with the
+  full roster in all three faction paints. Sources in `art-src/overhaul/`, cut by
+  `scripts/art-gen/cut_sheets.py`.
+- **Animation:** turrets turn separately from hulls, treads roll, infantry walk, guns recoil;
+  buildings rise, show damage and collapse; wrecks, craters and tracks stay on the ground.
+- **Effects:** each weapon has its own shot, flash and impact (`src/view/fx.ts`).
+- **Ground and fog:** blended terrain in baked blocks (`src/view/ground.ts`), soft eased fog
+  (`src/view/fog.ts`).
+- **Interface:** Rajdhani typeface, picture sidebar, portraits, briefings and rebuilt menus.
+- **Display corrections:** the power readout counts only the viewer's own buildings, and the
+  income figure is measured from delivered Shard.
+
 ## v0.64.1 (2026-11-03)
 
 Landed `c8b7913`, a 2026-10-30 fix that had only ever existed locally: Escape now cancels an armed
