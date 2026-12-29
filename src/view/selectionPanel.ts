@@ -16,6 +16,7 @@ import type { Stage } from './stage.js';
 import { SIM_TICK_RATE } from '../sim/loop.js';
 import { TILE_SUBUNITS } from '../sim/coords.js';
 import { chamferedRectPath } from './facet.js';
+import { font, INK } from './theme.js';
 
 type Entity = ReturnType<SimState['store']['all']>[number];
 type Rect = { x: number; y: number; w: number; h: number };
@@ -87,12 +88,25 @@ export function makeSelectionPanel(cfg: SelectionPanelConfig): SelectionPanel {
   function frame(r: Rect, cut: number): void {
     ctx.save();
     chamferedRectPath(ctx, r.x, r.y, r.w, r.h, cut);
-    ctx.fillStyle = 'rgba(9,12,18,0.88)';
+    ctx.fillStyle = 'rgba(11,16,23,0.92)';
     ctx.fill();
-    ctx.strokeStyle = 'rgba(232,236,242,0.38)';
+    ctx.strokeStyle = 'rgba(170,200,225,0.45)';
     ctx.lineWidth = 1;
     ctx.stroke();
+    ctx.fillStyle = 'rgba(200,225,245,0.12)';
+    ctx.fillRect(r.x + cut, r.y + 1, r.w - cut * 2, 1);
     ctx.restore();
+  }
+
+  /** The lit recess a portrait stands in. */
+  function well(x: number, y: number, w: number, h: number): void {
+    ctx.fillStyle = '#1a232f';
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = 'rgba(120,150,180,0.16)';
+    ctx.beginPath(); ctx.ellipse(x + w / 2, y + h * 0.56, w * 0.46, h * 0.36, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(160,190,215,0.22)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
   }
 
   function bar(x: number, y: number, w: number, h: number, ratio: number, color: string): void {
@@ -131,8 +145,7 @@ export function makeSelectionPanel(cfg: SelectionPanelConfig): SelectionPanel {
     const kind = e.components.faction?.faction ?? '';
     const team = e.components.faction?.team ?? 'neutral';
     ctx.save();
-    if (e.components.building) sprites.drawBuildingBody(ctx, kind, team, cx, cy, 0, size / sprites.BLDG);
-    else sprites.drawUnit(ctx, kind, team, undefined, -Math.PI / 2, cx, cy, 0, size / sprites.U, 'idle');
+    sprites.drawIcon(ctx, kind, team, !!e.components.building, cx, cy, size);
     ctx.restore();
   }
 
@@ -140,48 +153,66 @@ export function makeSelectionPanel(cfg: SelectionPanelConfig): SelectionPanel {
     const c = e.components;
     const kind = c.faction?.faction ?? '';
     const size = r.h - 12;
-    ctx.fillStyle = 'rgba(0,0,0,0.35)';
-    ctx.fillRect(r.x + 6, r.y + 6, size, size);
-    drawPortrait(e, r.x + 6 + size / 2, r.y + 6 + size / 2, size * 0.95);
+    well(r.x + 6, r.y + 6, size, size);
+    ctx.save();
+    ctx.beginPath(); ctx.rect(r.x + 6, r.y + 6, size, size); ctx.clip();
+    drawPortrait(e, r.x + 6 + size / 2, r.y + 6 + size / 2, size * 0.94);
+    ctx.restore();
 
-    const tx = r.x + size + 16;
-    const right = r.x + r.w - 10;
+    const tx = r.x + size + 18;
+    const right = r.x + r.w - 12;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.font = 'bold 13px monospace';
-    ctx.fillStyle = '#f0eee5';
-    ctx.fillText(nameOf(kind), tx, r.y + 8, right - tx);
     const rank = c.experience?.rank ?? 0;
+    ctx.font = font(19, 700);
+    ctx.fillStyle = INK.text;
+    ctx.fillText(nameOf(kind), tx, r.y + 7, right - tx - (rank > 0 ? 80 : 0));
     if (rank > 0) {
-      ctx.fillStyle = '#ffd34d';
+      const kills = `${c.experience?.kills ?? 0} kills`;
+      ctx.font = font(13, 600);
+      ctx.fillStyle = INK.gold;
       ctx.textAlign = 'right';
-      ctx.fillText(`${'★'.repeat(rank)} ${c.experience?.kills ?? 0}`, right, r.y + 8);
+      ctx.fillText(kills, right, r.y + 11);
+      const start = right - ctx.measureText(kills).width - 6;
+      for (let i = 0; i < rank; i++) {
+        const x = start - i * 11;
+        ctx.beginPath(); ctx.moveTo(x - 9, r.y + 16); ctx.lineTo(x - 4.5, r.y + 12); ctx.lineTo(x, r.y + 16); ctx.lineTo(x, r.y + 20); ctx.lineTo(x - 4.5, r.y + 16); ctx.lineTo(x - 9, r.y + 20); ctx.fill();
+      }
       ctx.textAlign = 'left';
     }
 
     const hp = c.health;
     if (hp) {
       const ratio = hp.hp / Math.max(1, hp.maxHp);
-      bar(tx, r.y + 27, Math.min(190, right - tx), 7, ratio, hpColor(ratio));
-      ctx.font = '11px monospace';
-      ctx.fillStyle = '#cfe0ee';
-      ctx.fillText(`${Math.ceil(hp.hp)} / ${hp.maxHp}`, tx + Math.min(190, right - tx) + 8, r.y + 25, Math.max(10, right - tx - 198));
+      const w = Math.min(240, right - tx - 90);
+      bar(tx, r.y + 31, w, 8, ratio, hpColor(ratio));
+      ctx.fillStyle = 'rgba(8,12,18,0.75)';
+      for (let i = 1; i < 12; i++) ctx.fillRect(tx + (w * i) / 12, r.y + 31, 1, 8);
+      ctx.font = font(13, 600);
+      ctx.fillStyle = INK.soft;
+      ctx.fillText(`${Math.ceil(hp.hp)} / ${hp.maxHp}`, tx + w + 8, r.y + 28, 86);
     }
 
-    const stats: string[] = [];
-    if (c.armor) stats.push(c.armor.armorClass);
+    let sx = tx;
+    const stat = (label: string, value: string): void => {
+      ctx.font = font(12, 500); ctx.fillStyle = INK.dim;
+      ctx.fillText(label, sx, r.y + 48);
+      sx += ctx.measureText(label).width + 4;
+      ctx.font = font(13, 700); ctx.fillStyle = INK.text;
+      ctx.fillText(value, sx, r.y + 47);
+      sx += ctx.measureText(value).width + 14;
+    };
     const weapon = c.combat?.weaponId ? weapons.weapons[c.combat.weaponId] : undefined;
+    if (c.armor) stat('Armor', c.armor.armorClass);
     if (weapon) {
-      stats.push(`DMG ${weapon.damage}`);
-      stats.push(`RNG ${weapon.range}`);
-      stats.push(`${(1 / weapon.cooldown).toFixed(1)}/s`);
+      stat('Damage', String(weapon.damage));
+      stat('Range', String(weapon.range));
+      stat('Rate', `${(1 / weapon.cooldown).toFixed(1)}/s`);
     }
-    if (c.movement) stats.push(`SPD ${((c.movement.speed * SIM_TICK_RATE) / TILE_SUBUNITS).toFixed(1)}`);
-    ctx.font = '11px monospace';
-    ctx.fillStyle = '#8fa3b8';
-    ctx.fillText(stats.join(' · '), tx, r.y + 44, right - tx);
-    ctx.fillStyle = '#9fd8ee';
-    ctx.fillText(statusOf(e), tx, r.y + 62, right - tx);
+    if (c.movement) stat('Speed', ((c.movement.speed * SIM_TICK_RATE) / TILE_SUBUNITS).toFixed(1));
+    ctx.font = font(14, 600);
+    ctx.fillStyle = INK.cyan;
+    ctx.fillText(statusOf(e), tx, r.y + 67, right - tx);
   }
 
   /** Columns for a group: two even rows where they fit, never below three across. */
@@ -202,14 +233,13 @@ export function makeSelectionPanel(cfg: SelectionPanelConfig): SelectionPanel {
         w: CELL - 3, h: CELL,
       };
       rects.push({ ...cell, action: `pick:${e.id}` });
-      ctx.fillStyle = hovered(cell) ? 'rgba(0,229,255,0.22)' : 'rgba(255,255,255,0.05)';
-      ctx.fillRect(cell.x, cell.y, cell.w, cell.h);
+      well(cell.x, cell.y, cell.w, cell.h);
+      if (hovered(cell)) { ctx.fillStyle = 'rgba(95,227,255,0.24)'; ctx.fillRect(cell.x, cell.y, cell.w, cell.h); }
       ctx.save();
       ctx.beginPath();
       ctx.rect(cell.x, cell.y, cell.w, cell.h);
       ctx.clip();
-      // Art fills only part of its cell; infantry would otherwise be a dot at this size.
-      drawPortrait(e, cell.x + cell.w / 2, cell.y + cell.h / 2 - 2, e.components.building ? 30 : 42);
+      drawPortrait(e, cell.x + cell.w / 2, cell.y + cell.h / 2 - 2, 34);
       ctx.restore();
       const hp = e.components.health;
       if (hp) {
@@ -219,8 +249,8 @@ export function makeSelectionPanel(cfg: SelectionPanelConfig): SelectionPanel {
     });
     if (ordered.length > shown.length) {
       const i = shown.length;
-      ctx.font = 'bold 12px monospace';
-      ctx.fillStyle = '#cfe0ee';
+      ctx.font = font(15, 700);
+      ctx.fillStyle = INK.soft;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(`+${ordered.length - shown.length}`,
@@ -241,8 +271,8 @@ export function makeSelectionPanel(cfg: SelectionPanelConfig): SelectionPanel {
       if (c.faction.faction === 'warden' || c.faction.faction === 'vane') hero = true;
     }
     const chips: { label: string; action: string; color: string }[] = [];
-    if (army > 0) chips.push({ label: `ARMY ${army}`, action: 'quick:army', color: '#9fd8ee' });
-    if (idle > 0) chips.push({ label: `IDLE ${idle}`, action: 'quick:idle', color: '#ffc94d' });
+    if (army > 0) chips.push({ label: `ARMY  ${army}`, action: 'quick:army', color: '#9fd8ee' });
+    if (idle > 0) chips.push({ label: `IDLE  ${idle}`, action: 'quick:idle', color: '#ffc94d' });
     if (hero) chips.push({ label: 'HERO', action: 'quick:hero', color: '#7df0ff' });
     const groups = cfg.getGroups?.();
     if (groups) {
@@ -252,7 +282,7 @@ export function makeSelectionPanel(cfg: SelectionPanelConfig): SelectionPanel {
         if (alive > 0) chips.push({ label: `${n} · ${alive}`, action: `group:${n}`, color: '#e8ecf2' });
       }
     }
-    ctx.font = 'bold 10px monospace';
+    ctx.font = font(13, 700);
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
     let cx = x;
@@ -262,12 +292,13 @@ export function makeSelectionPanel(cfg: SelectionPanelConfig): SelectionPanel {
       const r: Rect = { x: cx, y, w, h: BAR_H - 4 };
       rects.push({ ...r, action: chip.action });
       solids.push(r);
-      ctx.fillStyle = hovered(r) ? 'rgba(0,229,255,0.28)' : 'rgba(9,12,18,0.85)';
+      ctx.fillStyle = hovered(r) ? 'rgba(48,84,104,0.95)' : 'rgba(11,16,23,0.9)';
       ctx.fillRect(r.x, r.y, r.w, r.h);
-      ctx.strokeStyle = 'rgba(232,236,242,0.3)';
+      ctx.strokeStyle = 'rgba(170,200,225,0.4)';
       ctx.lineWidth = 1;
       ctx.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
       ctx.fillStyle = chip.color;
+      ctx.fillRect(r.x, r.y, 2, r.h);
       ctx.fillText(chip.label, r.x + 7, r.y + r.h / 2 + 1);
       cx += w + 4;
     }

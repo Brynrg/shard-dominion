@@ -20,7 +20,7 @@ import { font, INK } from './theme.js';
 import { hpColor, makeSelectionPanel } from './selectionPanel.js';
 import type { Stage } from './stage.js';
 import {
-  hashStr, chamferedRectPath, hexFacetPath,
+  hashStr, chamferedRectPath,
   buildCrackNetwork, drawCrackNetwork, type CrackBranch,
 } from './facet.js';
 
@@ -230,9 +230,6 @@ export function makeView(cfg: ViewConfig): View {
   // Use ctx as non-null after the check
   const context = ctx as CanvasRenderingContext2D;
 
-  // Create HUD (clickable C&C-style build sidebar; getHover drives button highlight)
-  const hud = makeHUD({ canvas, stage, commandKey: cfg.commandKey, simState, camera, getHover, cargoCapacity, viewerTeam: cfg.viewerTeam, isMuted: cfg.isMuted, unitCost: cfg.unitCost, powerDemandOf: cfg.powerDemandOf, playerFactionId: cfg.playerFactionId, isStorm: cfg.isStorm, refinements: cfg.refinements, units: cfg.hudUnits, structures: cfg.hudStructures, hasStructure: cfg.hasStructure, refinementBlocked: cfg.refinementBlocked });
-
   // Pre-bake the directional sprite bank once (S7-2). Units get DIRS fixed-lit
   // facings; buildings get a lit body. Animated accents are drawn live on top.
   const teamStyles: Record<string, TeamStyle> = {
@@ -247,6 +244,9 @@ export function makeView(cfg: ViewConfig): View {
     const paint = paintsFor(cfg.playerFactionId, cfg.enemyFactionId);
     sprites.setFactionIds({ [own]: paint.own, [foe]: paint.foe });
   }
+  // Create HUD (clickable C&C-style build sidebar; getHover drives button highlight)
+  const hud = makeHUD({ canvas, stage, sprites, commandKey: cfg.commandKey, simState, camera, getHover, cargoCapacity, viewerTeam: cfg.viewerTeam, isMuted: cfg.isMuted, unitCost: cfg.unitCost, powerDemandOf: cfg.powerDemandOf, playerFactionId: cfg.playerFactionId, isStorm: cfg.isStorm, refinements: cfg.refinements, units: cfg.hudUnits, structures: cfg.hudStructures, hasStructure: cfg.hasStructure, refinementBlocked: cfg.refinementBlocked });
+
   // Best-effort: swap in any delivered real sprite sheets (docs/ART_ASSETS_SPEC.md).
   // No manifest / missing sheets → silently stays procedural. Exposed for testing.
   // Streaming: what is on the map loads first, the rest of the roster in the background.
@@ -307,21 +307,20 @@ export function makeView(cfg: ViewConfig): View {
   // this only re-skins the decorative outer backing so minimapRect() hit-testing
   // and minimapJump() stay exactly as before.
   function drawRadarFrame(x: number, y: number, w: number, h: number): void {
-    context.save();
-    hexFacetPath(context, x - 3, y - 16, w + 6, h + 19);
-    context.fillStyle = '#0a0d12';
-    context.fill();
-    context.strokeStyle = '#e8ecf2';
-    context.globalAlpha = 0.4;
-    context.lineWidth = 1;
-    context.stroke();
-    context.restore();
+    const l = x - 4, r = x + w + 4, top = y - 21, cut = 9;
+    context.beginPath();
+    context.moveTo(l + cut, top); context.lineTo(r - cut, top); context.lineTo(r, top + cut);
+    context.lineTo(r, y + h + 4); context.lineTo(l, y + h + 4); context.lineTo(l, top + cut);
+    context.closePath();
+    context.fillStyle = '#111821'; context.fill();
+    context.strokeStyle = 'rgba(170,200,225,0.5)'; context.lineWidth = 1.2; context.stroke();
+    context.fillStyle = 'rgba(255,255,255,0.1)'; context.fillRect(l + cut, top + 1, r - l - cut * 2, 1);
   }
 
   function radarTitle(x: number, y: number): void {
-    context.fillStyle = INK.soft; context.font = font(13, 700); context.textAlign = 'left';
+    context.fillStyle = INK.text; context.font = font(13, 700); context.textAlign = 'left';
     context.textBaseline = 'alphabetic';
-    context.fillText('RADAR', x + 2, y - 4);
+    context.fillText('RADAR', x + 6, y - 6);
   }
   // Snow for a radar that is not there yet. Wider than the dish, so it can be shifted.
   let staticNoise: HTMLCanvasElement | null = null;
@@ -442,8 +441,11 @@ export function makeView(cfg: ViewConfig): View {
     if (onScreen) return; // you can see the base — no arrow needed
     const cxp = W / 2, cyp = H / 2;
     const ang = Math.atan2(s.sy - cyp, s.sx - cxp);
-    const px = Math.max(44, Math.min(W - 220, s.sx)); // keep clear of the right HUD
-    const py = Math.max(44, Math.min(H - 44, s.sy));
+    const px = Math.max(44, Math.min(hud.panelRect().x - 46, s.sx)); // the label must clear the sidebar too
+    let py = Math.max(44, Math.min(H - 44, s.sy));
+    const goals = onboarding?.objectivesBox(), radar = minimapRect();
+    if (goals && px > goals.x - 46 && px < goals.x + goals.w + 46) py = Math.max(py, goals.y + goals.h + 20);
+    if (px < radar.x + radar.w + 50) py = Math.min(py, radar.y - 56);
     context.save();
     context.translate(px, py);
     context.rotate(ang);
@@ -1213,6 +1215,21 @@ export function makeView(cfg: ViewConfig): View {
     fogField.draw(context, camera);
   }
 
+  /** The map's own border sinks into the dark, so its last row is not a ruled line. */
+  function drawMapEdge(): void {
+    const depth = 40 * camera.zoom;
+    const a = worldToScreen({ wx: 0, wy: 0 }, camera), b = worldToScreen({ wx: worldW, wy: worldH }, camera);
+    const strip = (x0: number, y0: number, x1: number, y1: number, x: number, y: number, w: number, h: number): void => {
+      const g = context.createLinearGradient(x0, y0, x1, y1);
+      g.addColorStop(0, 'rgba(7,8,14,1)'); g.addColorStop(0.4, 'rgba(7,8,14,0.55)'); g.addColorStop(1, 'rgba(7,8,14,0)');
+      context.fillStyle = g; context.fillRect(x, y, w, h);
+    };
+    if (a.sx > -depth) strip(a.sx, 0, a.sx + depth, 0, a.sx, 0, depth, stage.h);
+    if (b.sx < stage.w + depth) strip(b.sx, 0, b.sx - depth, 0, b.sx - depth, 0, depth, stage.h);
+    if (a.sy > -depth) strip(0, a.sy, 0, a.sy + depth, 0, a.sy, stage.w, depth);
+    if (b.sy < stage.h + depth) strip(0, b.sy, 0, b.sy - depth, 0, b.sy - depth, stage.w, depth);
+  }
+
   // An edge falloff that seats the field under the HUD. Four strips of one baked frame:
   // the clear middle of a full-screen image still costs a full-screen blend.
   let vignette: HTMLCanvasElement | null = null;
@@ -1542,8 +1559,8 @@ export function makeView(cfg: ViewConfig): View {
     edgeScroll(frameDtMs);   // move mouse to a screen edge → scroll the view (C&C/RA)
     keyScroll(frameDtMs);    // held arrow keys scroll continuously, at any frame rate
     clampCamera();  // keep the view on the map after any pan/zoom
-    // Clear canvas
-    context.fillStyle = '#000000';
+    // Ground nobody has mapped: the fog's own colour, so the map has no visible outside.
+    context.fillStyle = 'rgb(7,8,14)';
     context.fillRect(0, 0, stage.w, stage.h);
 
     // The world, offset by any shake. The HUD below stays perfectly still.
@@ -1569,6 +1586,7 @@ export function makeView(cfg: ViewConfig): View {
     drawProjectiles();
     fx.drawAir(context, camera, stage.w, stage.h);
     drawFog();
+    drawMapEdge();
     drawRankChevrons();
     drawTeamShapeMarkers();
     drawOrders();
@@ -1593,11 +1611,15 @@ export function makeView(cfg: ViewConfig): View {
       const field = battlefieldRect();
       const lift = selectionPanel.bottomInset();
       context.save();
-      context.fillStyle = '#0b1728ee';
-      context.fillRect(204, stage.h - 33 - lift, field.w - 212, 27);
-      context.fillStyle = INK.gold; context.font = font(14, 600);
-      context.textAlign = 'left'; context.textBaseline = 'middle';
-      context.fillText(hint, 212, stage.h - 19 - lift, field.w - 228);
+      context.font = font(14, 600);
+      const w = Math.min(field.w - 212, context.measureText(hint).width + 28);
+      const x = Math.max(204, Math.round((field.w - w) / 2)), y = stage.h - 33 - lift;
+      chamferedRectPath(context, x, y, w, 27, 6);
+      context.fillStyle = 'rgba(10,14,21,0.9)'; context.fill();
+      context.strokeStyle = 'rgba(255,208,106,0.55)'; context.lineWidth = 1; context.stroke();
+      context.fillStyle = INK.gold;
+      context.textAlign = 'center'; context.textBaseline = 'middle';
+      context.fillText(hint, x + w / 2, y + 14, w - 16);
       context.restore();
     }
 

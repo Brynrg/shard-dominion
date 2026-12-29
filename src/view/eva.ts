@@ -25,10 +25,6 @@ export function makeEva(canvas: HTMLCanvasElement, isMuted: () => boolean): Eva 
   // never fight the mission UI for space).
   const el = document.createElement('div');
   el.id = 'sd-eva';
-  el.style.cssText =
-    'position:absolute;left:50%;top:21%;transform:translateX(-50%);pointer-events:none;' + // clear of the objectives
-    'font-family:monospace;font-size:15px;font-weight:bold;letter-spacing:2px;color:#7fd4ff;' +
-    'text-shadow:0 0 6px rgba(0,180,255,0.8),0 1px 2px #000;opacity:0;transition:opacity 0.15s;z-index:30;';
   (canvas.parentElement ?? document.body).appendChild(el);
   let hideTimer: number | undefined;
 

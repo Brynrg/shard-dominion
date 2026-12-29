@@ -366,7 +366,12 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
 
   // Onboarding: per-mission briefing (sim paused until dismissed) + objective banner.
   // W3: the HOW TO PLAY block teaches on the first two missions only; later briefings get the room.
-  const onboarding = makeOnboarding({ ...mission.briefing, howto: mission.order <= 2 }, () => objectivesSystem.result.objectives, () => objectivesSystem.messages);
+  const chapter = CAMPAIGN.find(c => c.id === mission.id);
+  const onboarding = makeOnboarding({
+    ...mission.briefing, howto: mission.order <= 2,
+    art: chapter ? `act${chapter.act}_card` : 'title_backdrop',
+    eyebrow: chapter ? `ACT ${['I', 'II', 'III', 'IV'][chapter.act - 1]} · MISSION ${chapter.order}` : 'BATTLE BRIEFING',
+  }, () => objectivesSystem.result.objectives, () => objectivesSystem.messages);
 
   // Accessibility (view-level): screen-reader announcer + persisted settings.
   const a11y = makeA11ySettings();
@@ -585,25 +590,22 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
   // ── Replay HUD chrome (watch mode): badge + progress, and the end card. ──────
   function onReplayEnd(): void {
     const card = document.createElement('div');
-    card.style.cssText = 'position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(5,5,16,0.75);z-index:900;font-family:monospace;';
-    card.innerHTML = '<div style="text-align:center;padding:28px 40px;background:#101823;border:1px solid #00e5ff;border-radius:8px;">'
-      + '<div style="font-size:26px;color:#00e5ff;letter-spacing:3px;">REPLAY ENDED</div>'
-      + `<div style="color:#8fa3b8;font-size:12px;margin:8px 0 18px;">reached the save point — tick ${replay?.endTick ?? 0}</div>`
-      + '<button id="rpAgain" style="font-family:monospace;font-size:13px;padding:8px 18px;margin:0 6px;cursor:pointer;background:rgba(0,229,255,0.14);color:#00e5ff;border:1px solid #00e5ff;border-radius:4px;">⟲ WATCH AGAIN</button>'
-      + '<button id="rpMenu" style="font-family:monospace;font-size:13px;padding:8px 18px;margin:0 6px;cursor:pointer;background:rgba(20,26,34,0.9);color:#cfe0ee;border:1px solid #3a4a5a;border-radius:4px;">MENU</button>'
-      + '</div>';
+    card.className = 'sd-overlay sd-pause';
+    card.innerHTML = '<div class="sd-panel sd-narrow"><h1>REPLAY ENDED</h1>'
+      + `<p class="sd-lede">Reached the save point at tick ${replay?.endTick ?? 0}</p>`
+      + '<button id="rpAgain" class="sd-btn sd-primary">WATCH AGAIN</button><button id="rpMenu" class="sd-btn">MAIN MENU</button></div>';
     document.body.appendChild(card);
     (document.getElementById('rpAgain') as HTMLButtonElement).onclick = () => location.reload();
     (document.getElementById('rpMenu') as HTMLButtonElement).onclick = () => { location.search = ''; };
   }
   if (isWatch && replay) {
     const badge = document.createElement('div');
-    badge.style.cssText = 'position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:850;font-family:monospace;font-size:11px;color:#00e5ff;background:rgba(5,8,20,0.82);border:1px solid #26374a;border-radius:4px;padding:4px 10px;letter-spacing:1px;';
+    badge.className = 'sd-replay';
     document.body.appendChild(badge);
     const endTick = replay.endTick;
     window.setInterval(() => {
       const pct = Math.min(100, Math.round((state.tick / Math.max(1, endTick)) * 100));
-      badge.textContent = `🎞 REPLAY ${pct}% · tick ${state.tick}/${endTick} · +/- speed · P pause`;
+      badge.textContent = `REPLAY ${pct}% · tick ${state.tick}/${endTick} · +/- speed · P pause`;
     }, 250);
   }
 
@@ -1302,17 +1304,17 @@ function startMultiplayer(params: URLSearchParams): void {
   // a blank screen here made the field test feel broken before it began.
   const wait = document.createElement('div');
   wait.id = 'sd-mp-wait';
-  wait.style.cssText = 'position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:rgba(4,6,10,0.96);z-index:40;color:#cfe0ee;font-family:monospace;text-align:center;';
+  wait.className = 'sd-overlay';
   const inviteUrl = `${location.origin}${location.pathname}?${new URLSearchParams({ mp: '1', room, relay, ...(size === 4 ? { mode: '2v2' } : {}) }).toString()}`;
   wait.innerHTML =
-    `<div style="font-size:30px;font-weight:bold;color:#ffd34d;letter-spacing:2px;">MULTIPLAYER (EXPERIMENTAL)</div>` +
-    `<div id="sd-mp-status" style="font-size:14px;color:#8fb7c9;">Connecting to relay…</div>` +
-    `<div style="font-size:11px;color:#9fd8a9;max-width:600px;word-break:break-all;padding:8px 12px;background:rgba(10,14,20,0.85);border:1px solid #2a3a4a;border-radius:4px;">INVITE: ${inviteUrl}</div>`;
+    '<div class="sd-panel sd-medium"><h1>MULTIPLAYER</h1>' +
+    '<p id="sd-mp-status" class="sd-lede">Connecting to relay…</p>' +
+    `<div class="sd-invite">INVITE: ${inviteUrl}</div></div>`;
   const backBtn = document.createElement('button');
+  backBtn.className = 'sd-btn';
   backBtn.textContent = 'BACK TO MENU';
-  backBtn.style.cssText = 'font-family:monospace;font-size:12px;padding:6px 14px;cursor:pointer;background:rgba(20,26,34,0.9);color:#cfe0ee;border:1px solid #3a4a5a;border-radius:4px;';
   backBtn.onclick = () => { location.search = ''; };
-  wait.appendChild(backBtn);
+  wait.firstElementChild!.appendChild(backBtn);
   document.body.appendChild(wait);
   const status = (t: string): void => { const e = document.getElementById('sd-mp-status'); if (e) e.textContent = t; };
   const ws = new WebSocket(relay);
