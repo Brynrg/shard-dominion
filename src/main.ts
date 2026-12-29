@@ -41,6 +41,7 @@ import { teamTier } from './sim/tech.js';
 import { teamCredits, grantCredits as grantCredits2 } from './sim/ledger.js';
 import { makeTeamFactions, modCost, type FactionId } from './sim/factions.js';
 import { makeLockstep, type Lockstep } from './net/lockstep.js';
+import { parseSave, SAVE_VERSION } from './view/save.js';
 import { stateHash } from './sim/state.js';
 import { runTick as simRunTick } from './sim/loop.js';
 import { loadMission } from './loaders/missions.js';
@@ -257,7 +258,8 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
   const isContinue = params.get('continue') === '1' || isWatch;
   let savedBoot: { bonus?: number; deployment?: { squads: number; credits: number }; choice?: string | null } = {};
   if (isContinue) {
-    try { savedBoot = (JSON.parse(localStorage.getItem('shardDominion.save') ?? '{}') as { boot?: typeof savedBoot }).boot ?? {}; } catch { /* ignore */ }
+    const saved = parseSave(localStorage.getItem('shardDominion.save'));
+    savedBoot = saved?.boot ?? {};
   }
   const bonus = isContinue ? (savedBoot.bonus ?? 0) : takeBonus(mission.id);
   if (bonus > 0) grantCredits2(state, 'player', bonus, true);
@@ -302,10 +304,8 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
   // XP-6: the finale CHOICE — read what the panel stored; filter branch objectives.
   if (params.get('continue') === '1' && mission.choice) {
     // TP-4: a continued finale restores its saved branch before objectives filter.
-    try {
-      const sc = (JSON.parse(localStorage.getItem('shardDominion.save') ?? '{}') as { boot?: { choice?: string | null } }).boot?.choice;
-      if (sc) localStorage.setItem(`shardDominion.choice.${mission.id}`, sc);
-    } catch { /* ignore */ }
+    const sc = parseSave(localStorage.getItem('shardDominion.save'))?.boot?.choice;
+    if (sc) localStorage.setItem(`shardDominion.choice.${mission.id}`, sc);
   }
   // The active branch: a mission with its own `choice` reads its per-mission key;
   // an Act III `inheritsChoice` mission reads the stable campaign key (set at M14).
@@ -557,20 +557,22 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
   // Determinism makes the fast-forward EXACT (same mission + same log → same state).
   if (isContinue) {
     try {
-      const raw = localStorage.getItem('shardDominion.save');
-      if (raw) {
-        const save = JSON.parse(raw) as { missionId: string; tick: number; log: { t: number; i: Parameters<typeof rawQueue.push>[0] }[] };
+      const save = parseSave(localStorage.getItem('shardDominion.save'));
+      if (save) {
         if (save.missionId === mission.id) {
           onboarding.dismissBriefing(); // straight back into the fight
           if (isWatch) {
             // Playback: feed the log at live tick pace via onBeforeTick.
             // Existing pause + speed controls work unchanged (they gate tick
             // accumulation); canRunTick stops the sim at the save point.
-            replay = { log: save.log, li: 0, endTick: save.tick, ended: false };
+            replay = { log: save.log as { t: number; i: Parameters<typeof rawQueue.push>[0] }[], li: 0, endTick: save.tick, ended: false };
           } else {
             let li = 0;
             for (let t = 0; t < save.tick; t++) {
-              while (li < save.log.length && save.log[li]!.t === t) { rawQueue.push(save.log[li]!.i); intentLog.push(save.log[li]!); li++; }
+              while (li < save.log.length && save.log[li]!.t === t) {
+                const entry = save.log[li] as { t: number; i: Parameters<typeof rawQueue.push>[0] };
+                rawQueue.push(entry.i); intentLog.push(entry); li++;
+              }
               simRunTick(state, systems);
             }
           }
@@ -624,7 +626,7 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
     try {
       bootState.choice = mission.choice ? localStorage.getItem(`shardDominion.choice.${mission.id}`) : null;
       const payload = {
-        version: 2, missionId: mission.id, faction: playerFaction, difficulty,
+        version: SAVE_VERSION, missionId: mission.id, faction: playerFaction, difficulty,
         tick: state.tick, log: intentLog,
         boot: bootState, // TP-4: bonus + deployment + choice reproduce on continue
       };
@@ -641,10 +643,8 @@ export function bootstrap(missionRaw: unknown = skirmishData): void {
   // board is THIS mission; a foreign save would silently replace the match.
   const quickLoad = (): void => {
     try {
-      const raw = localStorage.getItem('shardDominion.save');
-      if (!raw) return;
-      const s = JSON.parse(raw) as { missionId?: string };
-      if (s.missionId !== mission.id) return;
+      const s = parseSave(localStorage.getItem('shardDominion.save'));
+      if (!s || s.missionId !== mission.id) return;
       const url = new URL(location.href); // keep mission/challenge/mp params intact
       url.searchParams.set('continue', '1');
       location.href = url.toString();
@@ -1304,7 +1304,7 @@ function startMultiplayer(params: URLSearchParams): void {
   wait.style.cssText = 'position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:rgba(4,6,10,0.96);z-index:40;color:#cfe0ee;font-family:monospace;text-align:center;';
   const inviteUrl = `${location.origin}${location.pathname}?${new URLSearchParams({ mp: '1', room, relay, ...(size === 4 ? { mode: '2v2' } : {}) }).toString()}`;
   wait.innerHTML =
-    `<div style="font-size:30px;font-weight:bold;color:#ffd34d;letter-spacing:2px;">MULTIPLAYER</div>` +
+    `<div style="font-size:30px;font-weight:bold;color:#ffd34d;letter-spacing:2px;">MULTIPLAYER (EXPERIMENTAL)</div>` +
     `<div id="sd-mp-status" style="font-size:14px;color:#8fb7c9;">Connecting to relay…</div>` +
     `<div style="font-size:11px;color:#9fd8a9;max-width:600px;word-break:break-all;padding:8px 12px;background:rgba(10,14,20,0.85);border:1px solid #2a3a4a;border-radius:4px;">INVITE: ${inviteUrl}</div>`;
   const backBtn = document.createElement('button');

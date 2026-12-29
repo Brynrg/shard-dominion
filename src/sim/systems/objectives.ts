@@ -63,16 +63,6 @@ function teamCredits(state: SimState, team: Team): number {
   return c;
 }
 
-// Phase A4: `eliminate` and `defeated` both mean "this side is finished", and that
-// is defined in exactly one place — src/sim/defeat.ts. Previously this file carried
-// its own copy of the rule ("no producers AND no living combat units"), which is what
-// forced the endgame map-sweep for the last stray unit.
-const defeatTracker = makeDefeatTracker();
-function teamIsFinished(state: SimState, team: Team): boolean {
-  defeatTracker.observe(state);
-  return defeatTracker.isDefeated(state, team);
-}
-
 export function makeObjectivesSystem(
   objectives: readonly Objective[],
   failures: readonly Failure[] = [],
@@ -83,6 +73,14 @@ export function makeObjectivesSystem(
   factions?: TeamFactions,
   bootChoice: string | null = null,
 ): ObjectivesSystem {
+  // Phase A4: `eliminate` and `defeated` both mean "this side is finished", and that
+  // is defined in exactly one place — src/sim/defeat.ts. The tracker is per-system
+  // so two missions in one process cannot leak "ever had a base" across each other.
+  const defeatTracker = makeDefeatTracker();
+  function teamIsFinished(state: SimState, team: Team): boolean {
+    defeatTracker.observe(state);
+    return defeatTracker.isDefeated(state, team);
+  }
   const triggerRunner = makeTriggerRunner(triggers, units, factions, bootChoice);
   const completedIds = new Set<string>(); // last-known complete objective ids (for trigger conditions)
   const forced = new Set<string>(); // force-completed objective ids (via trigger actions)

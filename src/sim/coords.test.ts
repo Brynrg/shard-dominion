@@ -29,4 +29,8 @@ describe('coords contract', () => {
     const s = worldToScreen(w, cam);
     expect(screenToWorld(s, cam)).toEqual({ wx: w.wx, wy: w.wy });
   });
+
+  it('world() snaps onto the integer 1/256-tile lattice', () => {
+    expect(world(10.4, 20.6)).toEqual({ wx: 10, wy: 21 });
+  });
 });

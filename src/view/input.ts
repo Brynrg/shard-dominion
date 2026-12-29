@@ -21,7 +21,7 @@ const TAP_SLOP_PX = 12;
  *  `team` (FG-7): the acting side — omitted = 'player' (single-player). In
  *  multiplayer the lockstep layer tags every intent with its seat's team so ONE
  *  command system serves both players deterministically. */
-export type CommandIntent = { team?: 'player' | 'enemy' } & (
+export type CommandIntent = { team?: 'player' | 'enemy'; seat?: number } & (
     // W4 hero kit: cast a hero ability (F1/F2 or the HUD bar); targeted kinds carry a point.
   | { type: 'ability'; abilityId: string; target?: WorldPos }
 | { type: 'select'; additive?: boolean; worldRect?: { minWx: number; minWy: number; maxWx: number; maxWy: number }; target?: WorldPos }

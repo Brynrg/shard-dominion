@@ -54,8 +54,8 @@ export function castAbility(
     const maxX = state.grid.width * TILE_SUBUNITS - 1;
     const maxY = state.grid.height * TILE_SUBUNITS - 1;
     hero.components.position = {
-      wx: Math.max(0, Math.min(target.wx, maxX)),
-      wy: Math.max(0, Math.min(target.wy, maxY)),
+      wx: Math.round(Math.max(0, Math.min(target.wx, maxX))),
+      wy: Math.round(Math.max(0, Math.min(target.wy, maxY))),
     };
     const mv = hero.components.movement;
     if (mv) { mv.target = null; mv.path = []; mv.attackMove = false; mv.orderQueue = []; }
